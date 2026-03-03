@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::auth::provider::OAuthProvider;
+
 /// Top-level configuration for Zem.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub account: AccountSection,
     pub imap: ImapSection,
     pub smtp: Option<SmtpSection>,
+    pub oauth: Option<OAuthSection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,20 +18,58 @@ pub struct AccountSection {
     pub email: String,
 }
 
+/// Encryption mode for IMAP/SMTP connections.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EncryptionMode {
+    Tls,
+    Starttls,
+    None,
+}
+
+impl Default for EncryptionMode {
+    fn default() -> Self {
+        Self::Tls
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImapSection {
     pub host: String,
     pub port: u16,
+    /// Encryption: "tls" (default), "starttls", or "none"
+    #[serde(default)]
+    pub encryption: EncryptionMode,
     pub login: String,
-    pub password: String,
+    /// Shell command that outputs the password to stdout.
+    /// Not required if [oauth] is configured.
+    pub password_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmtpSection {
     pub host: String,
     pub port: u16,
+    /// Encryption: "tls", "starttls" (default for port 587), or "none"
+    #[serde(default)]
+    pub encryption: EncryptionMode,
     pub login: String,
-    pub password: String,
+    /// Shell command that outputs the password to stdout.
+    /// Not required if [oauth] is configured.
+    pub password_command: Option<String>,
+}
+
+/// OAuth 2.0 configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthSection {
+    pub client_id: String,
+    pub client_secret: String,
+    #[serde(default = "default_provider")]
+    pub provider: OAuthProvider,
+}
+
+fn default_provider() -> OAuthProvider {
+    OAuthProvider::Gmail
 }
 
 impl Config {
@@ -43,18 +84,15 @@ impl Config {
         let path = Self::path();
 
         if !path.exists() {
-            // Create directory + example config
+            // Create directory + default config, then continue running
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("Cannot create config dir: {e}"))?;
             }
             std::fs::write(&path, DEFAULT_CONFIG)
-                .map_err(|e| format!("Cannot write example config: {e}"))?;
+                .map_err(|e| format!("Cannot write default config: {e}"))?;
 
-            return Err(format!(
-                "Config file created at: {}\nPlease fill in your IMAP/SMTP details and restart.",
-                path.display()
-            ));
+            eprintln!("Config created at: {}", path.display());
         }
 
         let content = std::fs::read_to_string(&path)
@@ -69,15 +107,21 @@ name = "Your Name"
 email = "you@example.com"
 
 [imap]
-host = "imap.example.com"
+host = "imap.gmail.com"
 port = 993
+encryption = "tls"
 login = "you@example.com"
-password = "your-password"
 
 # Optional SMTP section for sending email
 [smtp]
-host = "smtp.example.com"
+host = "smtp.gmail.com"
 port = 587
+encryption = "starttls"
 login = "you@example.com"
-password = "your-password"
+
+# OAuth 2.0 — sign in via browser instead of password
+[oauth]
+client_id = "YOUR_CLIENT_ID"
+client_secret = "YOUR_CLIENT_SECRET"
+provider = "gmail"
 "#;
