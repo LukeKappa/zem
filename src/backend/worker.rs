@@ -5,8 +5,12 @@ use email::envelope::SingleId;
 use email::folder::list::ListFolders;
 use email::message::get::GetMessages;
 use email::message::send::SendMessage;
+use email::message::delete::DeleteMessages;
+use email::message::r#move::MoveMessages;
 use email::smtp::SmtpContextSync;
 use email::backend::Backend;
+use email::flag::{Flag, Flags};
+use email::flag::add::AddFlags;
 
 use crate::auth::token_store;
 use crate::auth::token_store::Tokens;
@@ -54,103 +58,131 @@ pub async fn worker_loop(
     }
 
     // Process commands
-    while let Ok(cmd) = cmd_rx.recv_async().await {
-        match cmd {
-            BackendCommand::Reconnect => {
-                let _ = event_tx.send(BackendEvent::Status("connecting…".into()));
+    let mut sync_interval = tokio::time::interval(std::time::Duration::from_secs(600));
 
-                // Reload tokens from keyring — must use spawn_blocking
-                // because keyring/zbus cannot run inside an async runtime.
-                let config_email = config.account.email.clone();
-                let fresh_tokens = tokio::task::spawn_blocking(move || {
-                    let email = token_store::load_stored_email()
-                        .unwrap_or(config_email);
-                    token_store::load_tokens(&email)
-                })
-                .await
-                .ok()
-                .flatten();
+    loop {
+        tokio::select! {
+            _ = sync_interval.tick() => {
+                if let Some(ref imap) = imap_backend {
+                    sync_state(imap, &event_tx, cache.as_ref()).await;
+                }
+            }
+            cmd_res = cmd_rx.recv_async() => {
+                let cmd = match cmd_res {
+                    Ok(c) => c,
+                    Err(_) => break, // channel closed
+                };
+                match cmd {
+                    BackendCommand::Reconnect => {
+                        let _ = event_tx.send(BackendEvent::Status("connecting…".into()));
 
-                let (imap_ctx, account_config_ref) =
-                    build_imap_context(&config, account_config.clone(), fresh_tokens.as_ref());
-                match BackendBuilder::new(account_config_ref, imap_ctx)
-                    .build()
-                    .await
-                {
-                    Ok(b) => {
-                        imap_backend = Some(b);
-                        smtp_backend = build_smtp_backend(
-                            &config,
-                            account_config.clone(),
-                            &event_tx,
-                            fresh_tokens.as_ref(),
-                        )
-                        .await;
-                        let _ = event_tx.send(BackendEvent::ConnectionReady);
-                        handle_list_folders(
-                            imap_backend.as_ref().unwrap(),
-                            &event_tx,
-                            cache.as_ref(),
-                        )
-                        .await;
+                        // Reload tokens from keyring — must use spawn_blocking
+                        // because keyring/zbus cannot run inside an async runtime.
+                        let config_email = config.account.email.clone();
+                        let fresh_tokens = tokio::task::spawn_blocking(move || {
+                            let email = token_store::load_stored_email()
+                                .unwrap_or(config_email);
+                            token_store::load_tokens(&email)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        let (imap_ctx, account_config_ref) =
+                            build_imap_context(&config, account_config.clone(), fresh_tokens.as_ref());
+                        match BackendBuilder::new(account_config_ref, imap_ctx)
+                            .build()
+                            .await
+                        {
+                            Ok(b) => {
+                                imap_backend = Some(b);
+                                smtp_backend = build_smtp_backend(
+                                    &config,
+                                    account_config.clone(),
+                                    &event_tx,
+                                    fresh_tokens.as_ref(),
+                                )
+                                .await;
+                                let _ = event_tx.send(BackendEvent::ConnectionReady);
+                                handle_list_folders(
+                                    imap_backend.as_ref().unwrap(),
+                                    &event_tx,
+                                    cache.as_ref(),
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(BackendEvent::Error(format!(
+                                    "IMAP reconnect failed: {e}"
+                                )));
+                            }
+                        }
                     }
-                    Err(e) => {
-                        let _ = event_tx.send(BackendEvent::Error(format!(
-                            "IMAP reconnect failed: {e}"
-                        )));
+                    BackendCommand::ListFolders => {
+                        // Cache-first: serve cached immediately, then refresh from IMAP
+                        if let Some(c) = cache.as_ref() {
+                            let cached = c.load_folders();
+                            if !cached.is_empty() {
+                                let _ = event_tx.send(BackendEvent::FoldersLoaded(cached));
+                            }
+                        }
+                        if let Some(ref imap) = imap_backend {
+                            handle_list_folders(imap, &event_tx, cache.as_ref()).await;
+                        }
+                    }
+                    BackendCommand::ListEnvelopes { folder } => {
+                        // Cache-first: serve cached immediately, then refresh from IMAP
+                        if let Some(c) = cache.as_ref() {
+                            let cached = c.load_envelopes(&folder);
+                            if !cached.is_empty() {
+                                let _ = event_tx.send(BackendEvent::EnvelopesLoaded {
+                                    folder: folder.clone(),
+                                    envelopes: cached,
+                                });
+                            }
+                        }
+                        if let Some(ref imap) = imap_backend {
+                            handle_list_envelopes(imap, &event_tx, &folder, cache.as_ref()).await;
+                        }
+                    }
+                    BackendCommand::GetMessage { folder, uid } => {
+                        // Cache-first: serve cached body if available, skip IMAP
+                        if let Some(c) = cache.as_ref() {
+                            if let Some(body) = c.load_message(&folder, &uid) {
+                                let _ = event_tx.send(BackendEvent::MessageLoaded {
+                                    folder: folder.clone(),
+                                    uid: uid.clone(),
+                                    body,
+                                });
+                                continue; // message bodies don't change — skip IMAP
+                            }
+                        }
+                        if let Some(ref imap) = imap_backend {
+                            handle_get_message(imap, &event_tx, &folder, &uid, cache.as_ref()).await;
+                        }
+                    }
+                    BackendCommand::SendEmail {
+                        from,
+                        to,
+                        subject,
+                        body,
+                    } => {
+                        handle_send_email(&smtp_backend, &event_tx, &from, &to, &subject, &body).await;
+                    }
+                    BackendCommand::Archive { folder, uid } => {
+                        handle_archive(&event_tx, &folder, &uid, &config, cache.as_ref()).await;
+                    }
+                    BackendCommand::Delete { folder, uid } => {
+                        handle_delete(&event_tx, &folder, &uid, &config, cache.as_ref()).await;
+                    }
+                    BackendCommand::ForceSync => {
+                        if let Some(ref imap) = imap_backend {
+                            sync_state(imap, &event_tx, cache.as_ref()).await;
+                        } else {
+                            let _ = event_tx.send(BackendEvent::Error("Cannot sync: offline".into()));
+                        }
                     }
                 }
-            }
-            BackendCommand::ListFolders => {
-                // Cache-first: serve cached immediately, then refresh from IMAP
-                if let Some(c) = cache.as_ref() {
-                    let cached = c.load_folders();
-                    if !cached.is_empty() {
-                        let _ = event_tx.send(BackendEvent::FoldersLoaded(cached));
-                    }
-                }
-                if let Some(ref imap) = imap_backend {
-                    handle_list_folders(imap, &event_tx, cache.as_ref()).await;
-                }
-            }
-            BackendCommand::ListEnvelopes { folder } => {
-                // Cache-first: serve cached immediately, then refresh from IMAP
-                if let Some(c) = cache.as_ref() {
-                    let cached = c.load_envelopes(&folder);
-                    if !cached.is_empty() {
-                        let _ = event_tx.send(BackendEvent::EnvelopesLoaded {
-                            folder: folder.clone(),
-                            envelopes: cached,
-                        });
-                    }
-                }
-                if let Some(ref imap) = imap_backend {
-                    handle_list_envelopes(imap, &event_tx, &folder, cache.as_ref()).await;
-                }
-            }
-            BackendCommand::GetMessage { folder, uid } => {
-                // Cache-first: serve cached body if available, skip IMAP
-                if let Some(c) = cache.as_ref() {
-                    if let Some(body) = c.load_message(&folder, &uid) {
-                        let _ = event_tx.send(BackendEvent::MessageLoaded {
-                            folder: folder.clone(),
-                            uid: uid.clone(),
-                            body,
-                        });
-                        continue; // message bodies don't change — skip IMAP
-                    }
-                }
-                if let Some(ref imap) = imap_backend {
-                    handle_get_message(imap, &event_tx, &folder, &uid, cache.as_ref()).await;
-                }
-            }
-            BackendCommand::SendEmail {
-                from,
-                to,
-                subject,
-                body,
-            } => {
-                handle_send_email(&smtp_backend, &event_tx, &from, &to, &subject, &body).await;
             }
         }
     }
@@ -278,5 +310,130 @@ async fn handle_send_email(
         let _ = tx.send(BackendEvent::Error(
             "SMTP not configured. Add [smtp] section to config.".into(),
         ));
+    }
+}
+
+async fn handle_archive(
+    tx: &flume::Sender<BackendEvent>,
+    folder: &str,
+    uid: &str,
+    config: &Config,
+    cache: Option<&EmailCache>,
+) {
+    let archive_folder = config.account.folder_aliases.get("archive")
+        .cloned()
+        .unwrap_or_else(|| "Archive".to_string());
+
+    if let Some(c) = cache {
+        let _ = c.delete_message(folder, uid);
+        let action = crate::backend::types::PendingAction::Move {
+            uid: uid.to_string(),
+            folder: folder.to_string(),
+            target_folder: archive_folder.clone(),
+        };
+        if let Err(e) = c.save_pending_action(&action) {
+            let _ = tx.send(BackendEvent::Error(format!("Failed to queue archive: {e}")));
+        } else {
+            let cached = c.load_envelopes(folder);
+            let _ = tx.send(BackendEvent::EnvelopesLoaded {
+                folder: folder.to_string(),
+                envelopes: cached,
+            });
+            let _ = tx.send(BackendEvent::Status(format!("Archived to {} (pending sync)", archive_folder)));
+        }
+    } else {
+        let _ = tx.send(BackendEvent::Error("Cannot archive: offline and no SQLite cache".into()));
+    }
+}
+
+async fn handle_delete(
+    tx: &flume::Sender<BackendEvent>,
+    folder: &str,
+    uid: &str,
+    config: &Config,
+    cache: Option<&EmailCache>,
+) {
+    let trash_folder = config.account.folder_aliases.get("trash")
+        .cloned()
+        .unwrap_or_else(|| "Trash".to_string());
+
+    if let Some(c) = cache {
+        let _ = c.delete_message(folder, uid);
+        let action = if folder == trash_folder {
+            crate::backend::types::PendingAction::Delete {
+                uid: uid.to_string(),
+                folder: folder.to_string(),
+            }
+        } else {
+            crate::backend::types::PendingAction::Move {
+                uid: uid.to_string(),
+                folder: folder.to_string(),
+                target_folder: trash_folder,
+            }
+        };
+        if let Err(e) = c.save_pending_action(&action) {
+            let _ = tx.send(BackendEvent::Error(format!("Failed to queue delete: {e}")));
+        } else {
+            let cached = c.load_envelopes(folder);
+            let _ = tx.send(BackendEvent::EnvelopesLoaded {
+                folder: folder.to_string(),
+                envelopes: cached,
+            });
+            let _ = tx.send(BackendEvent::Status("Deleted (pending sync)".into()));
+        }
+    } else {
+        let _ = tx.send(BackendEvent::Error("Cannot delete: offline and no SQLite cache".into()));
+    }
+}
+
+async fn sync_state<T: BackendContext>(
+    imap: &Backend<T>,
+    tx: &flume::Sender<BackendEvent>,
+    cache: Option<&EmailCache>,
+) where
+    Backend<T>: AddFlags + DeleteMessages + MoveMessages + ListFolders,
+{
+    if let Some(c) = cache {
+        let actions = c.load_pending_actions();
+        if actions.is_empty() { return; }
+
+        let _ = tx.send(BackendEvent::Status("Syncing pending actions...".into()));
+
+        let mut any_errors = false;
+        for (id, action) in actions {
+            match action {
+                crate::backend::types::PendingAction::Move { ref uid, ref folder, ref target_folder } => {
+                    let env_id = email::envelope::Id::from(&SingleId::from(uid.as_str()));
+                    match MoveMessages::move_messages(imap, folder, target_folder, &env_id).await {
+                        Ok(()) => {
+                            let _ = c.delete_pending_action(id);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::Error(format!("Sync failed (Move to {target_folder}): {e}")));
+                            any_errors = true;
+                        }
+                    }
+                }
+                crate::backend::types::PendingAction::Delete { ref uid, ref folder } => {
+                    let env_id = email::envelope::Id::from(&SingleId::from(uid.as_str()));
+                    let flags = Flags::from_iter(vec![Flag::Deleted]);
+                    if AddFlags::add_flags(imap, folder, &env_id, &flags).await.is_ok() {
+                        if DeleteMessages::delete_messages(imap, folder, &env_id).await.is_ok() {
+                            let _ = c.delete_pending_action(id);
+                        } else {
+                            any_errors = true;
+                        }
+                    } else {
+                        any_errors = true;
+                    }
+                }
+            }
+        }
+        
+        if any_errors {
+            let _ = tx.send(BackendEvent::Status("Sync completed with errors".into()));
+        } else {
+            let _ = tx.send(BackendEvent::Status("Sync complete".into()));
+        }
     }
 }

@@ -22,3 +22,9 @@ sha2 = "0.10"
 tokio = { version = "1.49.0", features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }
 toml = "1.0.3"
 url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

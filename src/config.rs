@@ -16,6 +16,9 @@ pub struct Config {
 pub struct AccountSection {
     pub name: String,
     pub email: String,
+    /// Folder aliases: mapping logical names (e.g. "archive") to IMAP folder names.
+    #[serde(default)]
+    pub folder_aliases: std::collections::HashMap<String, String>,
 }
 
 /// Encryption mode for IMAP/SMTP connections.
@@ -105,6 +108,12 @@ impl Config {
 const DEFAULT_CONFIG: &str = r#"[account]
 name = "Your Name"
 email = "you@example.com"
+
+# Optoinal folder mapping (defaults to logical names like "archive" -> "Archive")
+[account.folder_aliases]
+archive = "Archive"
+sent = "Sent"
+trash = "Trash"
 
 [imap]
 host = "imap.gmail.com"

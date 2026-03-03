@@ -39,6 +39,13 @@ pub struct ComposeState {
     pub body: String,
 }
 
+/// Settings view mode.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsMode {
+    Menu,
+    Text,
+}
+
 /// The shared application model state.
 pub struct AppState {
     pub service: Option<BackendService>,
@@ -72,8 +79,12 @@ pub struct AppState {
     pub palette_query: String,
     pub palette_selected: usize,
     pub show_settings: bool,
+    pub settings_mode: SettingsMode,
     pub sidebar_visible: bool,
     pub keybindings: KeybindingManager,
+    pub editing_field: Option<String>,
+    pub edit_buffer: String,
+    pub search_query: String,
 }
 
 impl AppState {
@@ -132,12 +143,16 @@ impl AppState {
             palette_query: String::new(),
             palette_selected: 0,
             show_settings: false,
+            settings_mode: SettingsMode::Menu,
             sidebar_visible: true,
             keybindings: {
                 let mut kb = KeybindingManager::new();
                 kb.load_from_settings();
                 kb
             },
+            editing_field: None,
+            edit_buffer: String::new(),
+            search_query: String::new(),
         }
     }
 
@@ -246,5 +261,13 @@ impl AppState {
         self.loading = LoadingState::Idle;
         self.status_msg = None;
         self.error_msg = Some("Connection timed out. Please sign in again.".into());
+    }
+
+    pub fn save_config(&mut self) {
+        let path = crate::config::Config::path();
+        if let Ok(toml) = toml::to_string_pretty(&self.config) {
+            let _ = std::fs::write(path, toml);
+            self.status_msg = Some("Config saved".into());
+        }
     }
 }

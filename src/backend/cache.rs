@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use rusqlite::{Connection, params};
 
-use super::types::EnvelopeSummary;
+use super::types::{EnvelopeSummary, PendingAction};
 
 /// Local SQLite email cache.
 pub struct EmailCache {
@@ -153,12 +153,76 @@ impl EmailCache {
             .ok()
     }
 
+    pub fn delete_message(&self, folder: &str, uid: &str) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| format!("tx: {e}"))?;
+        tx.execute("DELETE FROM messages WHERE uid = ?1 AND folder = ?2", params![uid, folder])
+            .map_err(|e| format!("delete msg: {e}"))?;
+        tx.execute("DELETE FROM envelopes WHERE uid = ?1 AND folder = ?2", params![uid, folder])
+            .map_err(|e| format!("delete env: {e}"))?;
+        tx.commit().map_err(|e| format!("commit: {e}"))?;
+        Ok(())
+    }
+
+    // ── Pending Actions ───────────────────────────────────────────
+
+    pub fn save_pending_action(&self, action: &PendingAction) -> Result<(), String> {
+        match action {
+            PendingAction::Move { uid, folder, target_folder } => {
+                self.conn.execute(
+                    "INSERT INTO pending_actions (action, uid, folder, target_folder) VALUES (?1, ?2, ?3, ?4)",
+                    params!["Move", uid, folder, target_folder],
+                ).map_err(|e| format!("save move: {e}"))?;
+            }
+            PendingAction::Delete { uid, folder } => {
+                self.conn.execute(
+                    "INSERT INTO pending_actions (action, uid, folder) VALUES (?1, ?2, ?3)",
+                    params!["Delete", uid, folder],
+                ).map_err(|e| format!("save delete: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_pending_actions(&self) -> Vec<(i64, PendingAction)> {
+        let mut stmt = match self.conn.prepare("SELECT id, action, uid, folder, target_folder FROM pending_actions ORDER BY id ASC") {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+
+        let mut results = vec![];
+        if let Ok(rows) = stmt.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let action: String = row.get(1)?;
+            let uid: String = row.get(2)?;
+            let folder: String = row.get(3)?;
+            let target_folder: Option<String> = row.get(4)?;
+
+            let pending = match action.as_str() {
+                "Move" => PendingAction::Move { uid, folder, target_folder: target_folder.unwrap_or_default() },
+                "Delete" => PendingAction::Delete { uid, folder },
+                _ => return Err(rusqlite::Error::InvalidQuery), // should not happen
+            };
+            Ok((id, pending))
+        }) {
+            for r in rows.flatten() {
+                results.push(r);
+            }
+        }
+        results
+    }
+
+    pub fn delete_pending_action(&self, id: i64) -> Result<(), String> {
+        self.conn.execute("DELETE FROM pending_actions WHERE id = ?1", params![id])
+            .map_err(|e| format!("delete action: {e}"))?;
+        Ok(())
+    }
+
     // ── Maintenance ───────────────────────────────────────────────
 
     /// Clear all cached data (e.g. on sign-out or account switch).
     pub fn clear_all(&self) -> Result<(), String> {
         self.conn
-            .execute_batch("DELETE FROM folders; DELETE FROM envelopes; DELETE FROM messages;")
+            .execute_batch("DELETE FROM folders; DELETE FROM envelopes; DELETE FROM messages; DELETE FROM pending_actions;")
             .map_err(|e| format!("clear cache: {e}"))
     }
 }
@@ -183,5 +247,13 @@ CREATE TABLE IF NOT EXISTS messages (
     folder TEXT NOT NULL,
     body   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (uid, folder)
+);
+
+CREATE TABLE IF NOT EXISTS pending_actions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    action        TEXT NOT NULL,
+    uid           TEXT NOT NULL,
+    folder        TEXT NOT NULL,
+    target_folder TEXT
 );
 ";

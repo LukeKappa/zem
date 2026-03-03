@@ -8,6 +8,13 @@ pub struct EnvelopeSummary {
     pub is_read: bool,
 }
 
+/// Actions queued locally when offline or waiting for sync.
+#[derive(Clone, Debug)]
+pub enum PendingAction {
+    Move { uid: String, folder: String, target_folder: String },
+    Delete { uid: String, folder: String },
+}
+
 /// Commands the UI sends to the backend worker thread.
 pub enum BackendCommand {
     Reconnect,
@@ -20,6 +27,9 @@ pub enum BackendCommand {
         subject: String,
         body: String,
     },
+    Archive { folder: String, uid: String },
+    Delete { folder: String, uid: String },
+    ForceSync,
 }
 
 /// Events the backend sends back to the UI.

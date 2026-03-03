@@ -23,7 +23,7 @@ pub const BG: u32 = 0x101010;
 pub const BG_SURFACE: u32 = 0x161616;
 pub const BG_HOVER: u32 = 0x1E1E1E;
 pub const BG_SELECTED: u32 = 0x252525;
-pub const TEXT_PRIMARY: u32 = 0xEFEFEF;
+pub const TEXT_PRIMARY: u32 = 0xFFFFFF;
 pub const TEXT_SECONDARY: u32 = 0xADADAD;
 pub const TEXT_MUTED: u32 = 0x707070;
 pub const ACCENT: u32 = 0x6B8AFF;
@@ -165,7 +165,7 @@ impl ZemApp {
                 self.state.show_settings = false;
             }
             Command::SyncRefresh => {
-                self.state.send_cmd(BackendCommand::Reconnect);
+                self.state.send_cmd(BackendCommand::ForceSync);
             }
             Command::ToggleSidebar => {
                 self.state.sidebar_visible = !self.state.sidebar_visible;
@@ -189,6 +189,12 @@ impl ZemApp {
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         // Escape closes overlays
         if event.keystroke.key.as_str() == "escape" {
+            if self.state.editing_field.is_some() {
+                self.state.editing_field = None;
+                self.state.edit_buffer.clear();
+                cx.notify();
+                return;
+            }
             if self.state.show_command_palette {
                 self.state.show_command_palette = false;
                 self.state.palette_query.clear();
@@ -201,6 +207,91 @@ impl ZemApp {
                 cx.notify();
                 return;
             }
+        }
+
+        // When editing a field, capture typing
+        if let Some(key_path) = self.state.editing_field.clone() {
+            let key = event.keystroke.key.as_str();
+            if key == "backspace" {
+                self.state.edit_buffer.pop();
+                if key_path == "search" {
+                    self.state.search_query = self.state.edit_buffer.clone();
+                }
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                // Apply edit_buffer to config
+                match key_path.as_str() {
+                    "account.name" => self.state.config.account.name = self.state.edit_buffer.clone(),
+                    "account.email" => self.state.config.account.email = self.state.edit_buffer.clone(),
+                    "imap.host" => self.state.config.imap.host = self.state.edit_buffer.clone(),
+                    "imap.port" => {
+                        if let Ok(p) = self.state.edit_buffer.parse() {
+                            self.state.config.imap.port = p;
+                        }
+                    }
+                    "imap.login" => self.state.config.imap.login = self.state.edit_buffer.clone(),
+                    "smtp.host" => {
+                        if let Some(ref mut s) = self.state.config.smtp {
+                            s.host = self.state.edit_buffer.clone();
+                        }
+                    }
+                    "smtp.port" => {
+                        if let Some(ref mut s) = self.state.config.smtp {
+                            if let Ok(p) = self.state.edit_buffer.parse() {
+                                s.port = p;
+                            }
+                        }
+                    }
+                    "smtp.login" => {
+                        if let Some(ref mut s) = self.state.config.smtp {
+                            s.login = self.state.edit_buffer.clone();
+                        }
+                    }
+                    "alias.archive" => {
+                        self.state.config.account.folder_aliases.insert("archive".into(), self.state.edit_buffer.clone());
+                    }
+                    "alias.trash" => {
+                        self.state.config.account.folder_aliases.insert("trash".into(), self.state.edit_buffer.clone());
+                    }
+                    "alias.sent" => {
+                        self.state.config.account.folder_aliases.insert("sent".into(), self.state.edit_buffer.clone());
+                    }
+                    _ => {}
+                }
+                self.state.editing_field = None;
+                if key_path != "search" {
+                    self.state.edit_buffer.clear();
+                }
+                cx.notify();
+                return;
+            }
+            if key.len() == 1 && !event.keystroke.modifiers.control {
+                self.state.edit_buffer.push_str(key);
+                if key_path == "search" {
+                    self.state.search_query = self.state.edit_buffer.clone();
+                }
+                cx.notify();
+                return;
+            }
+            if key == "space" {
+                self.state.edit_buffer.push(' ');
+                if key_path == "search" {
+                    self.state.search_query = self.state.edit_buffer.clone();
+                }
+                cx.notify();
+                return;
+            }
+            if key == "dot" || key == "." {
+                self.state.edit_buffer.push('.');
+                if key_path == "search" {
+                    self.state.search_query = self.state.edit_buffer.clone();
+                }
+                cx.notify();
+                return;
+            }
+            return; // Eat other keys while editing
         }
 
         // When palette is open, handle typing/navigation

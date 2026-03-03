@@ -26,11 +26,7 @@ fn main() {
         app.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Zem — Email Client".into()),
-                    appears_transparent: false,
-                    ..Default::default()
-                }),
+                titlebar: None,
                 ..Default::default()
             },
             {

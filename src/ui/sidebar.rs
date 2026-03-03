@@ -9,31 +9,38 @@ impl ZemApp {
         let mut sidebar = div()
             .flex()
             .flex_col()
-            .w(px(140.0))
+            .w(px(200.0))
             .flex_shrink_0()
             .id("sidebar-scroll")
             .overflow_y_scroll()
-            .pt(px(8.0))
-            .pb(px(8.0));
+            .pt(px(20.0))
+            .pb(px(20.0))
+            .bg(rgb(super::BG));
+
+        // Folders Category Header
+        sidebar = sidebar.child(
+            div()
+                .px(px(16.0))
+                .py(px(4.0))
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(super::TEXT_MUTED))
+                .child("Folders"),
+        );
 
         for (i, name) in self.state.folders.iter().enumerate() {
             let is_selected = self.state.selected_folder == Some(i);
-            let label = name.clone();
+            let label = name.to_lowercase(); // Minimalist lowercase style from wireframe
 
             let row = div()
                 .px(px(16.0))
-                .py(px(5.0))
+                .py(px(4.0))
                 .text_xs()
                 .cursor(CursorStyle::PointingHand)
                 .text_color(if is_selected {
                     rgb(TEXT_PRIMARY)
                 } else {
                     rgb(TEXT_SECONDARY)
-                })
-                .font_weight(if is_selected {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
                 })
                 .when(is_selected, |s| s.bg(rgb(BG_SELECTED)))
                 .hover(|s| s.bg(rgb(BG_HOVER)))
@@ -45,6 +52,34 @@ impl ZemApp {
                 .child(label);
 
             sidebar = sidebar.child(row);
+        }
+
+        // Labels Category Header (Placeholder from wireframe)
+        sidebar = sidebar.child(
+            div()
+                .mt(px(16.0))
+                .px(px(16.0))
+                .py(px(4.0))
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(super::TEXT_MUTED))
+                .child("Labels"),
+        );
+
+        // Placeholder labels
+        let labels = vec!["Work", "Personal", "Lego", "Finance"];
+        for (i, label) in labels.into_iter().enumerate() {
+            sidebar = sidebar.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(4.0))
+                    .text_xs()
+                    .cursor(CursorStyle::PointingHand)
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .id(("label", i))
+                    .child(label),
+            );
         }
 
         sidebar

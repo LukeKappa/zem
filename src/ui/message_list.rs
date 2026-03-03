@@ -1,4 +1,4 @@
-use gpui::{InteractiveElement, StatefulInteractiveElement, *};
+use gpui::{InteractiveElement, StatefulInteractiveElement, prelude::FluentBuilder, *};
 
 use super::{ZemApp, BG, BG_HOVER, BG_SELECTED, TEXT_PRIMARY, TEXT_SECONDARY};
 use super::state::LoadingState;
@@ -62,7 +62,16 @@ impl ZemApp {
             );
         }
 
-        for (i, env) in self.state.envelopes.iter().enumerate() {
+        let query = self.state.search_query.to_lowercase();
+        let filtered_envelopes = self.state.envelopes.iter().enumerate().filter(|(_, env)| {
+            if query.is_empty() {
+                true
+            } else {
+                env.subject.to_lowercase().contains(&query) || env.from.to_lowercase().contains(&query)
+            }
+        });
+
+        for (i, env) in filtered_envelopes {
             let is_selected = self.state.selected_envelope == Some(i);
             let is_read = env.is_read;
 
@@ -72,31 +81,23 @@ impl ZemApp {
                 .px(px(16.0))
                 .py(px(8.0))
                 .cursor(CursorStyle::PointingHand)
-                .bg(if is_selected {
-                    rgb(BG_SELECTED)
-                } else {
-                    rgb(BG)
-                })
+                .when(is_selected, |s| s.bg(rgb(BG_SELECTED)))
                 .hover(|s| s.bg(rgb(BG_HOVER)))
                 .id(ElementId::Integer((i + 1000) as u64))
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.state.select_envelope(i);
                     cx.notify();
                 }))
-                // Line 1: sender (bold if unread) + time
+                // Line 1: sender (bold white) + time (right-aligned)
                 .child(
                     div()
                         .flex()
-                        .justify_between()
+                        .flex_row()
                         .items_center()
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(if is_read {
-                                    FontWeight::NORMAL
-                                } else {
-                                    FontWeight::BOLD
-                                })
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(if is_read {
                                     rgb(TEXT_SECONDARY)
                                 } else {
@@ -105,12 +106,12 @@ impl ZemApp {
                                 .overflow_hidden()
                                 .child(env.from.clone()),
                         )
+                        .child(div().flex_1()) // Spacer
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(TEXT_SECONDARY))
                                 .flex_shrink_0()
-                                .ml(px(8.0))
                                 .child(env.date.clone()),
                         ),
                 )
