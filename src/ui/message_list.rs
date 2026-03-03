@@ -71,63 +71,88 @@ impl ZemApp {
             }
         });
 
-        for (i, env) in filtered_envelopes {
-            let is_selected = self.state.selected_envelope == Some(i);
-            let is_read = env.is_read;
+        let item_count = filtered_envelopes.clone().count();
 
-            let row = div()
-                .flex()
-                .flex_col()
-                .px(px(16.0))
-                .py(px(8.0))
-                .cursor(CursorStyle::PointingHand)
-                .when(is_selected, |s| s.bg(rgb(BG_SELECTED)))
-                .hover(|s| s.bg(rgb(BG_HOVER)))
-                .id(ElementId::Integer((i + 1000) as u64))
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.state.select_envelope(i);
-                    cx.notify();
-                }))
-                // Line 1: sender (bold white) + time (right-aligned)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if is_read {
-                                    rgb(TEXT_SECONDARY)
-                                } else {
-                                    rgb(TEXT_PRIMARY)
-                                })
-                                .overflow_hidden()
-                                .child(env.from.clone()),
-                        )
-                        .child(div().flex_1()) // Spacer
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .flex_shrink_0()
-                                .child(env.date.clone()),
-                        ),
-                )
-                // Line 2: subject preview
-                .child(
-                    div()
-                        .text_xs()
-                        .mt(px(2.0))
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .overflow_hidden()
-                        .child(env.subject.clone()),
-                );
+        // 1. Gather all the matching indices first
+        let matching_indices: Vec<usize> = filtered_envelopes.map(|(i, _)| i).collect();
+        let view_handle = cx.entity().clone();
 
-            list = list.child(row);
-        }
+        // 2. Render virtualized list
+        let messages_list = uniform_list(
+            "message-list",
+            item_count,
+            move |range, _window, cx| {
+                let this = view_handle.read(cx);
+                let mut rows = Vec::new();
+                for &i in &matching_indices[range] {
+                    if let Some(env) = this.state.envelopes.get(i) {
+                        let is_selected = this.state.selected_envelope == Some(i);
+                        let is_read = env.is_read;
+                        
+                        let view_handle_click = view_handle.clone();
+                        let row = div()
+                            .flex()
+                            .flex_col()
+                            .h(px(54.0)) // Enforce uniform height for uniform_list
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .overflow_hidden()
+                            .cursor(CursorStyle::PointingHand)
+                            .when(is_selected, |s| s.bg(rgb(BG_SELECTED)))
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .id(ElementId::Integer((i + 1000) as u64))
+                            .on_click(move |_, _window, app| {
+                                view_handle_click.update(app, |this, ctx| {
+                                    this.state.select_envelope(i);
+                                    ctx.notify();
+                                });
+                            })
+                            // Line 1: sender (bold white) + time (right-aligned)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_read {
+                                                rgb(TEXT_SECONDARY)
+                                            } else {
+                                                rgb(TEXT_PRIMARY)
+                                            })
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(env.from.clone()),
+                                    )
+                                    .child(div().flex_1()) // Spacer
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .flex_shrink_0()
+                                            .child(env.date.clone()),
+                                    ),
+                            )
+                            // Line 2: subject preview
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .mt(px(2.0))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(env.subject.clone()),
+                            );
 
-        list
+                        rows.push(row);
+                    }
+                }
+                rows
+            },
+        ).size_full();
+
+        list.child(messages_list)
     }
 }

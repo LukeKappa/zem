@@ -144,17 +144,24 @@ impl ZemApp {
                     .flex()
                     .flex_col()
                     .px(px(24.0))
-                    .py(px(12.0));
+                    .py(px(12.0))
+                    .w_full();
 
-                let mut current_row = div().flex().flex_row().flex_wrap().line_height(rems(1.6));
+                let mut current_row = div().flex().flex_row().flex_wrap().line_height(rems(1.6)).w_full();
 
                 for (i, seg) in segments.into_iter().enumerate() {
                     match seg {
                         BodySegment::Text(t) => {
-                            current_row = current_row.child(div().text_xs().text_color(rgb(TEXT_PRIMARY)).child(t));
+                            let words = t.split_whitespace();
+                            for word in words {
+                                current_row = current_row.child(div().text_xs().text_color(rgb(TEXT_PRIMARY)).mr(px(4.0)).child(word.to_string()));
+                            }
                         }
                         BodySegment::Bold(t) => {
-                            current_row = current_row.child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(TEXT_PRIMARY)).child(t));
+                            let words = t.split_whitespace();
+                            for word in words {
+                                current_row = current_row.child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(TEXT_PRIMARY)).mr(px(4.0)).child(word.to_string()));
+                            }
                         }
                         BodySegment::Link(url) => {
                             let url_clone = url.clone();
@@ -171,7 +178,7 @@ impl ZemApp {
                         }
                         BodySegment::Newline => {
                             body_view = body_view.child(current_row);
-                            current_row = div().flex().flex_row().flex_wrap().line_height(rems(1.6));
+                            current_row = div().flex().flex_row().flex_wrap().line_height(rems(1.6)).w_full();
                         }
                     }
                 }

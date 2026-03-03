@@ -219,7 +219,7 @@ async fn handle_list_envelopes<T: BackendContext>(
 {
     let opts = ListEnvelopesOptions {
         page: 0,
-        page_size: 50,
+        page_size: usize::MAX,
         ..Default::default()
     };
     match ListEnvelopes::list_envelopes(imap, folder, opts).await {
@@ -320,11 +320,15 @@ async fn handle_archive(
     config: &Config,
     cache: Option<&EmailCache>,
 ) {
-    let archive_folder = config.account.folder_aliases.get("archive")
+    let mut archive_folder = config.account.folder_aliases.get("archive")
         .cloned()
         .unwrap_or_else(|| "Archive".to_string());
 
     if let Some(c) = cache {
+        if let Some(real_folder) = c.load_folders().into_iter().find(|f| f.eq_ignore_ascii_case(&archive_folder)) {
+            archive_folder = real_folder;
+        }
+
         let _ = c.delete_message(folder, uid);
         let action = crate::backend::types::PendingAction::Move {
             uid: uid.to_string(),
@@ -353,11 +357,15 @@ async fn handle_delete(
     config: &Config,
     cache: Option<&EmailCache>,
 ) {
-    let trash_folder = config.account.folder_aliases.get("trash")
+    let mut trash_folder = config.account.folder_aliases.get("trash")
         .cloned()
         .unwrap_or_else(|| "Trash".to_string());
 
     if let Some(c) = cache {
+        if let Some(real_folder) = c.load_folders().into_iter().find(|f| f.eq_ignore_ascii_case(&trash_folder)) {
+            trash_folder = real_folder;
+        }
+
         let _ = c.delete_message(folder, uid);
         let action = if folder == trash_folder {
             crate::backend::types::PendingAction::Delete {
@@ -403,13 +411,18 @@ async fn sync_state<T: BackendContext>(
         for (id, action) in actions {
             match action {
                 crate::backend::types::PendingAction::Move { ref uid, ref folder, ref target_folder } => {
+                    let mut actual_target = target_folder.clone();
+                    if let Some(real_folder) = c.load_folders().into_iter().find(|f| f.eq_ignore_ascii_case(&actual_target)) {
+                        actual_target = real_folder;
+                    }
+
                     let env_id = email::envelope::Id::from(&SingleId::from(uid.as_str()));
-                    match MoveMessages::move_messages(imap, folder, target_folder, &env_id).await {
+                    match MoveMessages::move_messages(imap, folder, &actual_target, &env_id).await {
                         Ok(()) => {
                             let _ = c.delete_pending_action(id);
                         }
                         Err(e) => {
-                            let _ = tx.send(BackendEvent::Error(format!("Sync failed (Move to {target_folder}): {e}")));
+                            let _ = tx.send(BackendEvent::Error(format!("Sync failed (Move to {actual_target}): {e}")));
                             any_errors = true;
                         }
                     }
