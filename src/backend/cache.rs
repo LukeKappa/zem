@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use rusqlite::{Connection, params};
 
-use super::types::{EnvelopeSummary, PendingAction};
+use super::types::{EnvelopeSummary, PendingAction, Draft};
 
 /// Local SQLite email cache.
 pub struct EmailCache {
@@ -9,6 +9,15 @@ pub struct EmailCache {
 }
 
 impl EmailCache {
+    /// Open a database at a specific path (for testing).
+    pub fn open_path(path: &std::path::Path) -> Result<Self, String> {
+        let conn = Connection::open(path)
+            .map_err(|e| format!("Cannot open DB at {:?}: {}", path, e))?;
+        conn.execute_batch(SCHEMA).map_err(|e| format!("Schema migration: {}", e))?;
+        Self::run_migrations(&conn);
+        Ok(Self { conn })
+    }
+
     /// Open (or create) the cache database.
     pub fn open() -> Result<Self, String> {
         let path = Self::db_path();
@@ -20,13 +29,31 @@ impl EmailCache {
         let conn = Connection::open(&path)
             .map_err(|e| format!("Cannot open cache DB: {e}"))?;
 
-        // Enable WAL mode for better concurrent read performance
         conn.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|e| format!("PRAGMA: {e}"))?;
 
-        // Run migrations
+        // Run base schema
         conn.execute_batch(SCHEMA)
             .map_err(|e| format!("Schema migration: {e}"))?;
+
+        // Run migrations for new columns (idempotent)
+        Self::run_migrations(&conn);
+
+        Ok(Self { conn })
+    }
+
+    /// Open an in-memory database (for testing).
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("Cannot open in-memory DB: {e}"))?;
+
+        conn.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(|e| format!("PRAGMA: {e}"))?;
+
+        conn.execute_batch(SCHEMA)
+            .map_err(|e| format!("Schema migration: {e}"))?;
+
+        Self::run_migrations(&conn);
 
         Ok(Self { conn })
     }
@@ -36,6 +63,21 @@ impl EmailCache {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("zem")
             .join("cache.db")
+    }
+
+    /// Idempotent column migrations — ALTER TABLE ADD COLUMN is no-op if column exists.
+    fn run_migrations(conn: &Connection) {
+        let migrations = [
+            "ALTER TABLE envelopes ADD COLUMN recipient TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE envelopes ADD COLUMN cc TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE envelopes ADD COLUMN reply_to TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE envelopes ADD COLUMN message_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE envelopes ADD COLUMN raw_date TEXT NOT NULL DEFAULT ''",
+        ];
+        for sql in &migrations {
+            // Ignore errors — "duplicate column name" means already migrated.
+            let _ = conn.execute_batch(sql);
+        }
     }
 
     // ── Folders ────────────────────────────────────────────────────
@@ -86,8 +128,9 @@ impl EmailCache {
 
         let mut stmt = tx
             .prepare(
-                "INSERT OR REPLACE INTO envelopes (uid, folder, sender, subject, date, is_read) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO envelopes \
+                 (uid, folder, sender, subject, date, is_read, recipient, cc, reply_to, message_id, raw_date) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
             .map_err(|e| format!("prepare: {e}"))?;
 
@@ -99,6 +142,11 @@ impl EmailCache {
                 env.subject,
                 env.date,
                 env.is_read as i32,
+                env.to,
+                env.cc,
+                env.reply_to,
+                env.message_id,
+                env.raw_date,
             ])
             .map_err(|e| format!("insert envelope: {e}"))?;
         }
@@ -110,7 +158,8 @@ impl EmailCache {
 
     pub fn load_envelopes(&self, folder: &str) -> Vec<EnvelopeSummary> {
         let mut stmt = match self.conn.prepare(
-            "SELECT uid, sender, subject, date, is_read FROM envelopes WHERE folder = ?1",
+            "SELECT uid, sender, subject, date, is_read, recipient, cc, reply_to, message_id, raw_date \
+             FROM envelopes WHERE folder = ?1 ORDER BY raw_date DESC",
         ) {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -124,6 +173,11 @@ impl EmailCache {
                 subject: row.get(2)?,
                 date: row.get(3)?,
                 is_read: row.get::<_, i32>(4)? != 0,
+                to: row.get::<_, String>(5).unwrap_or_default(),
+                cc: row.get::<_, String>(6).unwrap_or_default(),
+                reply_to: row.get::<_, String>(7).unwrap_or_default(),
+                message_id: row.get::<_, String>(8).unwrap_or_default(),
+                raw_date: row.get::<_, String>(9).unwrap_or_default(),
             })
         }) {
             for r in rows.flatten() {
@@ -179,6 +233,12 @@ impl EmailCache {
                     params!["Delete", uid, folder],
                 ).map_err(|e| format!("save delete: {e}"))?;
             }
+            PendingAction::SendEmail(draft) => {
+                self.conn.execute(
+                    "INSERT INTO drafts (sender, recipient, subject, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![draft.from, draft.to, draft.subject, draft.body],
+                ).map_err(|e| format!("save draft: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -200,7 +260,7 @@ impl EmailCache {
             let pending = match action.as_str() {
                 "Move" => PendingAction::Move { uid, folder, target_folder: target_folder.unwrap_or_default() },
                 "Delete" => PendingAction::Delete { uid, folder },
-                _ => return Err(rusqlite::Error::InvalidQuery), // should not happen
+                _ => return Err(rusqlite::Error::InvalidQuery),
             };
             Ok((id, pending))
         }) {
@@ -217,12 +277,44 @@ impl EmailCache {
         Ok(())
     }
 
+    // ── Drafts ────────────────────────────────────────────────────
+
+    pub fn load_drafts(&self) -> Vec<(i64, Draft)> {
+        let mut stmt = match self.conn.prepare("SELECT id, sender, recipient, subject, body FROM drafts ORDER BY id ASC") {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+
+        let mut results = vec![];
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                Draft {
+                    from: row.get(1)?,
+                    to: row.get(2)?,
+                    subject: row.get(3)?,
+                    body: row.get(4)?,
+                },
+            ))
+        }) {
+            for r in rows.flatten() {
+                results.push(r);
+            }
+        }
+        results
+    }
+
+    pub fn delete_draft(&self, id: i64) -> Result<(), String> {
+        self.conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])
+            .map_err(|e| format!("delete draft: {e}"))?;
+        Ok(())
+    }
+
     // ── Maintenance ───────────────────────────────────────────────
 
-    /// Clear all cached data (e.g. on sign-out or account switch).
     pub fn clear_all(&self) -> Result<(), String> {
         self.conn
-            .execute_batch("DELETE FROM folders; DELETE FROM envelopes; DELETE FROM messages; DELETE FROM pending_actions;")
+            .execute_batch("DELETE FROM folders; DELETE FROM envelopes; DELETE FROM messages; DELETE FROM pending_actions; DELETE FROM drafts;")
             .map_err(|e| format!("clear cache: {e}"))
     }
 }
@@ -255,5 +347,13 @@ CREATE TABLE IF NOT EXISTS pending_actions (
     uid           TEXT NOT NULL,
     folder        TEXT NOT NULL,
     target_folder TEXT
+);
+
+CREATE TABLE IF NOT EXISTS drafts (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender   TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    subject  TEXT NOT NULL DEFAULT '',
+    body     TEXT NOT NULL DEFAULT ''
 );
 ";

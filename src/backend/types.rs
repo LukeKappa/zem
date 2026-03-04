@@ -3,9 +3,23 @@
 pub struct EnvelopeSummary {
     pub id: String,
     pub from: String,
+    pub to: String,
+    pub cc: String,
+    pub reply_to: String,
     pub subject: String,
     pub date: String,
+    pub raw_date: String,
+    pub message_id: String,
     pub is_read: bool,
+}
+
+/// A draft email saved offline for later sending.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
 }
 
 /// Actions queued locally when offline or waiting for sync.
@@ -13,6 +27,7 @@ pub struct EnvelopeSummary {
 pub enum PendingAction {
     Move { uid: String, folder: String, target_folder: String },
     Delete { uid: String, folder: String },
+    SendEmail(Draft),
 }
 
 /// Commands the UI sends to the backend worker thread.
@@ -40,6 +55,7 @@ pub enum BackendEvent {
     EnvelopesLoaded { folder: String, envelopes: Vec<EnvelopeSummary> },
     MessageLoaded { folder: String, uid: String, body: String },
     EmailSent,
+    DraftQueued,
     /// Non-error status/progress update (e.g. "Connecting…").
     Status(String),
     Error(String),

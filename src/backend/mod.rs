@@ -1,7 +1,7 @@
 pub mod cache;
 mod connection;
 pub mod types;
-mod worker;
+pub mod worker;
 
 pub use types::{BackendCommand, BackendEvent, EnvelopeSummary};
 

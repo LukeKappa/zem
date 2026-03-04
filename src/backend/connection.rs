@@ -103,7 +103,8 @@ pub fn build_imap_context(
         ..Default::default()
     });
 
-    let imap_ctx = ImapContextBuilder::new(account_config.clone(), imap_config);
+    let imap_ctx = ImapContextBuilder::new(account_config.clone(), imap_config)
+        .with_pool_size(2);
     (imap_ctx, account_config)
 }
 

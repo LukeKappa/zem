@@ -1,15 +1,7 @@
-mod auth;
-mod backend;
-mod config;
-mod ui;
-
-use gpui::*;
-use config::Config;
-use backend::BackendService;
-use ui::{AppState, ZemApp};
+use zem::config::Config;
+use zem::backend::BackendService;
 
 fn main() {
-    // Load config (or create example and exit gracefully)
     let config = match Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -18,26 +10,19 @@ fn main() {
         }
     };
 
-    let service = BackendService::start(config.clone());
+    println!("Zem backend starting…");
+    let service = BackendService::start(config);
 
-    Application::new().run(move |app: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), app);
-        let config_clone = config.clone();
-        app.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: None,
-                ..Default::default()
-            },
-            {
-                move |_window, cx| {
-                    cx.new(move |cx| {
-                        let state = AppState::new(service, config_clone);
-                        ZemApp::new(state, cx)
-                    })
-                }
-            },
-        )
-        .unwrap();
-    });
+    // Print events to stdout for now (headless mode)
+    loop {
+        match service.event_rx.recv() {
+            Ok(event) => {
+                println!("[event] {:?}", event);
+            }
+            Err(_) => {
+                eprintln!("Backend channel closed, shutting down.");
+                break;
+            }
+        }
+    }
 }
