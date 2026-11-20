@@ -269,8 +269,6 @@ impl Render for ZemApp {
 
         div()
             .id("zem-root")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
             .relative()
             .size_full()
             .bg(theme.background)
@@ -280,14 +278,22 @@ impl Render for ZemApp {
                     .size_full()
                     .child(self.title_bar.clone())
                     .child(
-                        h_flex()
+                        v_flex()
+                            .id("zem-workspace-body")
+                            .track_focus(&self.focus_handle)
+                            .on_key_down(cx.listener(Self::handle_key_down))
                             .flex_1()
                             .min_h_0()
-                            .overflow_hidden()
-                            .child(self.activity_rail.clone())
-                            .child(main_content),
-                    )
-                    .child(self.status_bar.clone()),
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(self.activity_rail.clone())
+                                    .child(main_content),
+                            )
+                            .child(self.status_bar.clone()),
+                    ),
             )
             .child(self.compose_modal.clone())
             .child(self.command_palette.clone())
