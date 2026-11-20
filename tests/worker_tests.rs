@@ -142,10 +142,16 @@ async fn test_archive_saves_pending_action() {
     // Send Archive command
     cmd_tx.send(BackendCommand::Archive { folder: "INBOX".into(), uid: "100".into() }).unwrap();
 
-    // Give worker a moment to process
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait up to 3s for worker to finish initial offline check and process the command
+    let mut pending = Vec::new();
+    for _ in 0..120 {
+        pending = cache.load_pending_actions();
+        if !pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
-    let pending = cache.load_pending_actions();
     assert_eq!(pending.len(), 1, "Should have 1 pending action");
     
     match &pending[0].1 {
@@ -163,9 +169,16 @@ async fn test_delete_saves_pending_action() {
     let (cmd_tx, _event_rx, cache) = setup_worker_offline().await;
     
     cmd_tx.send(BackendCommand::Delete { folder: "INBOX".into(), uid: "200".into() }).unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let pending = cache.load_pending_actions();
+    let mut pending = Vec::new();
+    for _ in 0..120 {
+        pending = cache.load_pending_actions();
+        if !pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     assert_eq!(pending.len(), 1);
     
     match &pending[0].1 {
@@ -189,9 +202,15 @@ async fn test_send_email_queues_draft_when_offline() {
         body: "World".into() 
     }).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut drafts = Vec::new();
+    for _ in 0..120 {
+        drafts = cache.load_drafts();
+        if !drafts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
-    let drafts = cache.load_drafts();
     assert_eq!(drafts.len(), 1, "Draft should be queued because offline");
     assert_eq!(drafts[0].1.subject, "Hello");
 }
