@@ -1,133 +1,318 @@
-use gpui::prelude::*;
-pub mod test_model;
-use gpui::prelude::*;
-pub mod workspace;
-pub mod theme;
-pub mod title_bar;
-pub mod sidebar;
-pub mod tab_bar;
+pub mod activity_rail;
+pub mod command_palette;
+pub mod compose;
 pub mod email_list;
 pub mod email_viewer;
+pub mod settings;
+pub mod sidebar;
 pub mod status_bar;
-pub mod command_palette;
+pub mod theme;
+pub mod title_bar;
+pub mod workspace;
 
-pub use state::{AppState, ZemApp};
+use gpui::prelude::*;
+use gpui::*;
+
+use crate::backend::BackendService;
+use crate::config::Config;
+
+use activity_rail::ActivityRail;
+use command_palette::{CommandPalette, execute_palette_action, filtered_commands};
+use compose::ComposeModal;
+use email_list::EmailList;
+use email_viewer::EmailViewer;
+use settings::SettingsView;
+use sidebar::Sidebar;
+use status_bar::StatusBar;
+use title_bar::TitleBar;
+use workspace::{ActiveInput, ActiveRoute, Workspace};
 
 #[inline(always)]
-pub fn h_flex() -> gpui::Div {
-    gpui::div().flex().flex_row()
+pub fn h_flex() -> Div {
+    div().flex().flex_row()
 }
 
 #[inline(always)]
-pub fn v_flex() -> gpui::Div {
-    gpui::div().flex().flex_col()
+pub fn v_flex() -> Div {
+    div().flex().flex_col()
 }
 
-mod state {
-    use gpui::prelude::*;
-    use gpui::*;
+/// Root GPUI view implementing the FluxDown-inspired desktop shell for Zem.
+pub struct ZemApp {
+    focus_handle: FocusHandle,
+    workspace: Entity<Workspace>,
+    title_bar: Entity<TitleBar>,
+    activity_rail: Entity<ActivityRail>,
+    sidebar: Entity<Sidebar>,
+    email_list: Entity<EmailList>,
+    email_viewer: Entity<EmailViewer>,
+    settings_view: Entity<SettingsView>,
+    status_bar: Entity<StatusBar>,
+    compose_modal: Entity<ComposeModal>,
+    command_palette: Entity<CommandPalette>,
+}
 
-    use crate::backend::BackendService;
-    use crate::config::Config;
-    use super::theme::Theme;
-    use super::title_bar::TitleBar;
-    use super::sidebar::Sidebar;
-    use super::tab_bar::TabBar;
-    use super::email_list::EmailList;
-    use super::email_viewer::EmailViewer;
-    use super::status_bar::StatusBar;
-    use super::command_palette::CommandPalette;
-    use super::{h_flex, v_flex};
-    use super::workspace::Workspace;
+impl ZemApp {
+    pub fn new(config: Config, service: BackendService, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let event_rx = service.event_rx.clone();
+        let workspace = cx.new(|_| Workspace::new(config, &service));
 
-    /// Application state shared across all UI components.
-    pub struct AppState {
-        #[allow(dead_code)]
-        pub service: BackendService,
-        #[allow(dead_code)]
-        pub config: Config,
-        pub theme: Theme,
+        // Continuously bridge BackendService events into GPUI Workspace state.
+        let ws_for_events = workspace.clone();
+        cx.spawn(async move |_, cx| {
+            while let Ok(event) = event_rx.recv_async().await {
+                let res = ws_for_events.update(cx, |ws, cx| {
+                    ws.apply_backend_event(event, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let title_bar = cx.new(|cx| TitleBar::new(workspace.clone(), cx));
+        let activity_rail = cx.new(|cx| ActivityRail::new(workspace.clone(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(workspace.clone(), cx));
+        let email_list = cx.new(|cx| EmailList::new(workspace.clone(), cx));
+        let email_viewer = cx.new(|cx| EmailViewer::new(workspace.clone(), cx));
+        let settings_view = cx.new(|cx| SettingsView::new(workspace.clone(), cx));
+        let status_bar = cx.new(|cx| StatusBar::new(workspace.clone(), cx));
+        let compose_modal = cx.new(|cx| ComposeModal::new(workspace.clone(), cx));
+        let command_palette = cx.new(|cx| CommandPalette::new(workspace.clone(), cx));
+
+        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+
+        Self {
+            focus_handle,
+            workspace,
+            title_bar,
+            activity_rail,
+            sidebar,
+            email_list,
+            email_viewer,
+            settings_view,
+            status_bar,
+            compose_modal,
+            command_palette,
+        }
     }
 
-    impl AppState {
-        pub fn new(service: BackendService, config: Config) -> Self {
-            Self {
-                service,
-                config,
-                theme: Theme::default(),
+    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let cmd_or_ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let key = ks.key.as_str();
+
+        // Global keyboard shortcuts
+        if cmd_or_ctrl {
+            match key {
+                "k" => {
+                    self.workspace
+                        .update(cx, |ws, cx| ws.toggle_command_palette(cx));
+                    return;
+                }
+                "n" => {
+                    self.workspace.update(cx, |ws, cx| ws.open_compose(cx));
+                    return;
+                }
+                "b" => {
+                    self.workspace.update(cx, |ws, cx| ws.toggle_sidebar(cx));
+                    return;
+                }
+                "f" => {
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.active_input = ActiveInput::Search;
+                        if ws.active_route == ActiveRoute::Settings {
+                            ws.active_route = ActiveRoute::Mail;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                "r" => {
+                    self.workspace.update(cx, |ws, cx| ws.force_sync(cx));
+                    return;
+                }
+                "," => {
+                    self.workspace.update(cx, |ws, cx| {
+                        let next = if ws.active_route == ActiveRoute::Settings {
+                            ActiveRoute::Mail
+                        } else {
+                            ActiveRoute::Settings
+                        };
+                        ws.set_route(next, cx);
+                    });
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Escape closes overlays or blurs search
+        if key == "escape" {
+            self.workspace.update(cx, |ws, cx| {
+                if ws.command_palette_open {
+                    ws.toggle_command_palette(cx);
+                } else if ws.compose.open {
+                    ws.close_compose(cx);
+                } else if ws.active_input != ActiveInput::None {
+                    ws.active_input = ActiveInput::None;
+                    cx.notify();
+                }
+            });
+            return;
+        }
+
+        // Command palette navigation
+        let palette_open = self.workspace.read(cx).command_palette_open;
+        if palette_open {
+            match key {
+                "up" => {
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.command_palette_index = ws.command_palette_index.saturating_sub(1);
+                        cx.notify();
+                    });
+                    return;
+                }
+                "down" => {
+                    self.workspace.update(cx, |ws, cx| {
+                        let count = filtered_commands(&ws.command_palette_query).len();
+                        if count > 0 {
+                            ws.command_palette_index = (ws.command_palette_index + 1).min(count - 1);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                "enter" => {
+                    self.workspace.update(cx, |ws, cx| {
+                        let cmds = filtered_commands(&ws.command_palette_query);
+                        if let Some(cmd) = cmds.get(ws.command_palette_index) {
+                            execute_palette_action(cmd.action, ws, cx);
+                        }
+                    });
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Compose tabbing between fields
+        let compose_open = self.workspace.read(cx).compose.open;
+        if compose_open && key == "tab" {
+            self.workspace.update(cx, |ws, cx| {
+                ws.active_input = match ws.active_input {
+                    ActiveInput::ComposeTo => ActiveInput::ComposeSubject,
+                    ActiveInput::ComposeSubject => ActiveInput::ComposeBody,
+                    _ => ActiveInput::ComposeTo,
+                };
+                cx.notify();
+            });
+            return;
+        }
+
+        // Text input handling for Search, CommandPalette, and Compose fields
+        let active_input = self.workspace.read(cx).active_input;
+        if active_input != ActiveInput::None {
+            if key == "backspace" {
+                self.workspace.update(cx, |ws, cx| ws.handle_backspace(cx));
+                return;
+            }
+            if key == "enter" && active_input == ActiveInput::ComposeBody {
+                self.workspace
+                    .update(cx, |ws, cx| ws.handle_text_input("\n", cx));
+                return;
+            }
+            if !cmd_or_ctrl && !ks.modifiers.alt {
+                if let Some(ref ch) = ks.key_char {
+                    if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                        let text = ch.clone();
+                        self.workspace
+                            .update(cx, |ws, cx| ws.handle_text_input(&text, cx));
+                    }
+                }
             }
         }
     }
+}
 
-    /// Root application view — Zed-like workspace layout.
-    pub struct ZemApp {
-        title_bar: Entity<TitleBar>,
-        sidebar: Entity<Sidebar>,
-        tab_bar: Entity<TabBar>,
-        email_list: Entity<EmailList>,
-        email_viewer: Entity<EmailViewer>,
-        status_bar: Entity<StatusBar>,
-        command_palette: Entity<CommandPalette>,
-        workspace: Model<Workspace>,
-        theme: Theme,
-    }
-
-    impl ZemApp {
-        pub fn new(state: AppState, cx: &mut Context<Self>) -> Self {
-            let theme = state.theme.clone();
-            let workspace = cx.new_model(|cx| Workspace::new(cx));
-
-            let title_bar = cx.new(|_cx| TitleBar::new(workspace.clone(), theme.clone()));
-            let sidebar = cx.new(|_cx| Sidebar::new(workspace.clone(), theme.clone()));
-            let tab_bar = cx.new(|_cx| TabBar::new(workspace.clone(), theme.clone()));
-            let email_list = cx.new(|_cx| EmailList::new(workspace.clone(), theme.clone()));
-            let email_viewer = cx.new(|_cx| EmailViewer::new(workspace.clone(), theme.clone()));
-            let status_bar = cx.new(|_cx| StatusBar::new(workspace.clone(), theme.clone()));
-            let command_palette = cx.new(|_cx| CommandPalette::new(workspace.clone(), theme.clone()));
-
-            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-
-            Self {
-                title_bar,
-                sidebar,
-                tab_bar,
-                email_list,
-                email_viewer,
-                status_bar,
-                command_palette,
-                workspace,
-                theme,
-            }
-        }
-    }
-
-    impl Render for ZemApp {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .id("zem-root")
-                .relative()
-                .size_full()
-                .bg(self.theme.bg_primary)
-                .text_color(self.theme.fg_primary)
-                .child(
-                    v_flex()
-                        .size_full()
-                        .child(self.title_bar.clone())
-                        .child(self.tab_bar.clone())
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .overflow_hidden()
-                                .child(self.sidebar.clone())
-                                .child(self.email_list.clone())
-                                .child(self.email_viewer.clone()),
-                        )
-                        .child(self.status_bar.clone()),
-                )
-                .child(self.command_palette.clone())
-        }
+impl Focusable for ZemApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
+impl Render for ZemApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle);
+        }
 
+        let ws = self.workspace.read(cx);
+        let theme = ws.theme.clone();
+        let route = ws.active_route;
 
+        let main_content: AnyElement = if route == ActiveRoute::Settings {
+            self.settings_view.clone().into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.sidebar.clone())
+                .child(self.email_list.clone())
+                .child(self.email_viewer.clone())
+                .into_any_element()
+        };
+
+        div()
+            .id("zem-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.text_primary)
+            .child(
+                v_flex()
+                    .size_full()
+                    .child(self.title_bar.clone())
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(self.activity_rail.clone())
+                            .child(main_content),
+                    )
+                    .child(self.status_bar.clone()),
+            )
+            .child(self.compose_modal.clone())
+            .child(self.command_palette.clone())
+    }
+}
+
+/// Launch the GPUI desktop window for Zem.
+pub fn run_app(config: Config, service: BackendService) {
+    Application::new().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Zem".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        cx.open_window(options, |_, cx| {
+            cx.new(|cx| ZemApp::new(config, service, cx))
+        })
+        .expect("failed to open Zem window");
+
+        cx.activate(true);
+    });
+}

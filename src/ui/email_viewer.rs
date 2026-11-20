@@ -1,187 +1,353 @@
 use gpui::prelude::*;
 use gpui::*;
-use crate::ui::workspace::Workspace;
-use super::{theme::Theme, h_flex, v_flex};
-use super::email_list::Email;
 
-/// Email viewer pane — full email reading view.
+use super::workspace::{
+    Workspace, extract_email_address, sender_display_name, sender_initials,
+};
+use super::{h_flex, v_flex};
+
+/// FluxDown-styled elevated reading pane (`surface` layer) for viewing & acting on messages.
 pub struct EmailViewer {
-    workspace: Model<Workspace>,
-    theme: Theme,
-    email: Option<Email>,
+    workspace: Entity<Workspace>,
 }
 
 impl EmailViewer {
-    pub fn new(workspace: Model<Workspace>, theme: Theme) -> Self {
-        let emails = Email::mock_inbox();
-        Self {
-            theme,
-            email: emails.into_iter().next(),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn set_email(&mut self, email: Option<Email>) {
-        self.email = email;
-    }
-
-    fn render_header_field(&self, label: &str, value: SharedString) -> Div {
-        h_flex()
-            .gap(px(8.))
-            .py(px(2.))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(self.theme.fg_muted)
-                    .w(px(50.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(SharedString::from(label.to_string())),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(self.theme.fg_primary)
-                    .child(value),
-            )
-    }
-
-    fn render_action_button(&self, label: &str, id_str: &str) -> Stateful<Div> {
-        div()
-            .id(SharedString::from(id_str.to_string()))
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(px(4.))
-            .text_size(px(11.5))
-            .text_color(self.theme.fg_muted)
-            .border_1()
-            .border_color(self.theme.border_light)
-            .cursor_pointer()
-            .hover(|s: StyleRefinement| s.bg(self.theme.bg_hover).text_color(self.theme.fg_primary))
-            .child(SharedString::from(label.to_string()))
+    pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        Self { workspace }
     }
 }
 
 impl Render for EmailViewer {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme.clone();
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        let theme = ws.theme.clone();
+        let envelope = ws.selected_envelope();
+        let body = ws.selected_body().cloned();
+        let is_loading = envelope
+            .as_ref()
+            .and_then(|e| ws.loading_body_uid.as_ref().map(|uid| uid == &e.id))
+            .unwrap_or(false);
 
-        match &self.email {
-            Some(email) => {
-                let from_label = SharedString::from(
-                    format!("{} <{}>", email.from_name, email.from_email)
-                );
-                let subject = email.subject.clone();
-                let date = email.date.clone();
-                let preview = email.preview.clone();
-                let from_name = email.from_name.clone();
+        let Some(env) = envelope else {
+            return v_flex()
+                .id("email-viewer-empty")
+                .flex_1()
+                .h_full()
+                .bg(theme.surface)
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(44.))
+                        .h(px(44.))
+                        .rounded(theme.radius_lg)
+                        .bg(theme.surface_secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(18.))
+                        .text_color(theme.text_tertiary)
+                        .child("✉"),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child("Select a message to read"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.text_tertiary)
+                        .child("Press Ctrl+N to compose or Ctrl+K for commands"),
+                )
+                .into_any_element();
+        };
 
-                let body_text = format!(
-                    "Hi,\n\n{}\n\nLooking forward to your thoughts on this.\n\nBest regards,\n{}",
-                    preview, from_name
-                );
+        let is_starred = ws.starred_uids.contains(&env.id);
+        let subject: SharedString = if env.subject.trim().is_empty() {
+            "(No Subject)".into()
+        } else {
+            env.subject.clone().into()
+        };
+        let sender_name: SharedString = sender_display_name(&env.from).into();
+        let sender_addr: SharedString = extract_email_address(&env.from).into();
+        let initials: SharedString = sender_initials(&env.from).into();
+        let to_text: SharedString = env.to.clone().into();
+        let cc_text: SharedString = env.cc.clone().into();
+        let date_text: SharedString = env.date.clone().into();
+        let uid_for_star = env.id.clone();
 
-                let mut body_lines = v_flex().gap(px(12.));
-                for line in body_text.split('\n') {
-                    let line_str: SharedString = line.to_string().into();
-                    let el = div()
-                        .text_size(px(13.))
-                        .text_color(theme.fg_primary);
-                    let el = if line.is_empty() {
-                        el.h(px(12.))
+        let ws_reply = self.workspace.clone();
+        let ws_reply_all = self.workspace.clone();
+        let ws_forward = self.workspace.clone();
+        let ws_archive = self.workspace.clone();
+        let ws_delete = self.workspace.clone();
+        let ws_star = self.workspace.clone();
+
+        let action_btn = |id: &'static str, label: &'static str, destructive: bool| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(theme.radius_md)
+                .bg(theme.surface_secondary)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if destructive {
+                    theme.danger
+                } else {
+                    theme.text_secondary
+                })
+                .hover(move |s| {
+                    s.bg(theme.nav_selected).text_color(if destructive {
+                        theme.danger
                     } else {
-                        el.child(line_str)
-                    };
-                    body_lines = body_lines.child(el);
-                }
+                        theme.text_primary
+                    })
+                })
+                .child(label)
+        };
 
+        // Render formatted message body with quote-line detection
+        let mut body_view = v_flex().gap(px(6.)).w_full();
+        if is_loading && body.is_none() {
+            body_view = body_view.child(
                 div()
-                    .id("email-viewer")
-                    .flex_1()
-                    .h_full()
-                    .bg(theme.bg_primary)
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .overflow_y_scroll()
-                    // Header
+                    .text_size(px(13.))
+                    .text_color(theme.text_tertiary)
+                    .child("Loading message body…"),
+            );
+        } else if let Some(text) = body {
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    body_view = body_view.child(div().h(px(8.)));
+                } else if line.trim_start().starts_with('>') {
+                    let quoted: SharedString =
+                        line.trim_start().trim_start_matches('>').trim().to_string().into();
+                    body_view = body_view.child(
+                        div()
+                            .pl(px(12.))
+                            .py(px(2.))
+                            .border_l_2()
+                            .border_color(theme.accent)
+                            .text_size(px(13.))
+                            .text_color(theme.text_tertiary)
+                            .child(quoted),
+                    );
+                } else {
+                    body_view = body_view.child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(line.to_string())),
+                    );
+                }
+            }
+        } else {
+            body_view = body_view.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme.text_tertiary)
+                    .child("Message body not cached yet."),
+            );
+        }
+
+        v_flex()
+            .id("email-viewer")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(theme.surface)
+            // Top action toolbar (40px height matching list pane header!)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(40.))
+                    .px(px(20.))
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.hairline)
                     .child(
-                        v_flex()
-                            .w_full()
-                            .px(px(24.))
-                            .py(px(16.))
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .gap(px(8.))
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(action_btn("btn-reply", "↩ Reply", false).on_click(
+                                move |_, _, cx| {
+                                    ws_reply.update(cx, |w, cx| w.open_reply(false, cx));
+                                },
+                            ))
+                            .child(action_btn("btn-reply-all", "↩ Reply All", false).on_click(
+                                move |_, _, cx| {
+                                    ws_reply_all.update(cx, |w, cx| w.open_reply(true, cx));
+                                },
+                            ))
+                            .child(action_btn("btn-forward", "↪ Forward", false).on_click(
+                                move |_, _, cx| {
+                                    ws_forward.update(cx, |w, cx| w.open_forward(cx));
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
                             .child(
                                 div()
-                                    .text_size(px(16.))
-                                    .text_color(theme.fg_primary)
+                                    .id("btn-viewer-star")
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded(theme.radius_md)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.surface_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .text_color(if is_starred {
+                                        theme.warning
+                                    } else {
+                                        theme.text_tertiary
+                                    })
+                                    .hover(|s| s.bg(theme.nav_selected))
+                                    .on_click(move |_, _, cx| {
+                                        ws_star.update(cx, |w, cx| {
+                                            w.toggle_star(&uid_for_star, cx);
+                                        });
+                                    })
+                                    .child(if is_starred { "★" } else { "☆" }),
+                            )
+                            .child(action_btn("btn-archive", "Archive", false).on_click(
+                                move |_, _, cx| {
+                                    ws_archive.update(cx, |w, cx| w.archive_selected(cx));
+                                },
+                            ))
+                            .child(action_btn("btn-delete", "Delete", true).on_click(
+                                move |_, _, cx| {
+                                    ws_delete.update(cx, |w, cx| w.delete_selected(cx));
+                                },
+                            )),
+                    ),
+            )
+            // Scrollable message content
+            .child(
+                v_flex()
+                    .id("email-viewer-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px(px(28.))
+                    .py(px(22.))
+                    .gap(px(18.))
+                    // Subject + sender metadata header
+                    .child(
+                        v_flex()
+                            .gap(px(14.))
+                            .pb(px(16.))
+                            .border_b_1()
+                            .border_color(theme.hairline)
+                            .child(
+                                div()
+                                    .text_size(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
                                     .child(subject),
                             )
                             .child(
-                                v_flex()
-                                    .gap(px(1.))
-                                    .child(self.render_header_field("From", from_label))
-                                    .child(self.render_header_field("To", "you@example.com".into()))
-                                    .child(self.render_header_field("Date", date)),
-                            )
-                            .child(
                                 h_flex()
-                                    .gap(px(6.))
-                                    .mt(px(4.))
-                                    .child(self.render_action_button("Reply", "btn-reply"))
-                                    .child(self.render_action_button("Reply All", "btn-reply-all"))
-                                    .child(self.render_action_button("Forward", "btn-forward"))
-                                    .child(self.render_action_button("Delete", "btn-delete")),
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .w(px(34.))
+                                                    .h(px(34.))
+                                                    .rounded_full()
+                                                    .bg(theme.accent_soft)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.accent)
+                                                    .child(initials),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap(px(6.))
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(theme.text_primary)
+                                                                    .child(sender_name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.))
+                                                                    .text_color(theme.text_tertiary)
+                                                                    .child(SharedString::from(format!(
+                                                                        "<{sender_addr}>"
+                                                                    ))),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap(px(8.))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(theme.text_tertiary)
+                                                                    .child(SharedString::from(format!(
+                                                                        "To: {to_text}"
+                                                                    ))),
+                                                            )
+                                                            .when(!cc_text.is_empty(), |this| {
+                                                                this.child(
+                                                                    div()
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(theme.text_tertiary)
+                                                                        .child(SharedString::from(
+                                                                            format!("Cc: {cc_text}"),
+                                                                        )),
+                                                                )
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_tertiary)
+                                            .child(date_text),
+                                    ),
                             ),
                     )
-                    // Body
-                    .child(
-                        div()
-                            .flex_1()
-                            .px(px(24.))
-                            .py(px(20.))
-                            .child(body_lines),
-                    )
-                    .into_any_element()
-            }
-            None => {
-                // Empty state
-                div()
-                    .id("email-viewer-empty")
-                    .flex_1()
-                    .h_full()
-                    .bg(theme.bg_primary)
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        v_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(32.))
-                                    .text_color(theme.fg_disabled)
-                                    .child("📧"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .text_color(theme.fg_muted)
-                                    .child("Select an email to read"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme.fg_disabled)
-                                    .child("Or press Ctrl+K to open command palette"),
-                            ),
-                    )
-                    .into_any_element()
-            }
-        }
+                    // Message body
+                    .child(body_view),
+            )
+            .into_any_element()
     }
 }

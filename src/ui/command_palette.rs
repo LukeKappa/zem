@@ -1,239 +1,370 @@
 use gpui::prelude::*;
 use gpui::*;
-use crate::ui::workspace::Workspace;
-use super::{theme::Theme, h_flex, v_flex};
 
-/// A command entry in the palette.
-#[derive(Clone, Debug)]
-struct Command {
-    name: SharedString,
-    shortcut: SharedString,
-    category: SharedString,
+use super::theme::ThemePreset;
+use super::workspace::{ActiveRoute, MailFilter, Workspace};
+use super::{h_flex, v_flex};
+
+#[derive(Clone, Copy, Debug)]
+pub enum PaletteAction {
+    Compose,
+    Reply,
+    Archive,
+    Delete,
+    Sync,
+    ToggleSidebar,
+    ShowUnread,
+    ShowAll,
+    GoMail,
+    GoStarred,
+    OpenSettings,
+    CycleTheme,
+    ThemePreset(ThemePreset),
 }
 
-/// The command palette — Zed's central UI element.
+#[derive(Clone, Debug)]
+pub struct PaletteCommand {
+    pub label: &'static str,
+    pub category: &'static str,
+    pub shortcut: &'static str,
+    pub action: PaletteAction,
+}
+
+pub fn all_commands() -> Vec<PaletteCommand> {
+    vec![
+        PaletteCommand {
+            label: "New Message",
+            category: "Mail",
+            shortcut: "Ctrl+N",
+            action: PaletteAction::Compose,
+        },
+        PaletteCommand {
+            label: "Reply to Selected",
+            category: "Mail",
+            shortcut: "",
+            action: PaletteAction::Reply,
+        },
+        PaletteCommand {
+            label: "Archive Selected",
+            category: "Mail",
+            shortcut: "",
+            action: PaletteAction::Archive,
+        },
+        PaletteCommand {
+            label: "Delete Selected",
+            category: "Mail",
+            shortcut: "",
+            action: PaletteAction::Delete,
+        },
+        PaletteCommand {
+            label: "Sync Now",
+            category: "Sync",
+            shortcut: "Ctrl+R",
+            action: PaletteAction::Sync,
+        },
+        PaletteCommand {
+            label: "Toggle Sidebar",
+            category: "View",
+            shortcut: "Ctrl+B",
+            action: PaletteAction::ToggleSidebar,
+        },
+        PaletteCommand {
+            label: "Filter: Unread Only",
+            category: "View",
+            shortcut: "",
+            action: PaletteAction::ShowUnread,
+        },
+        PaletteCommand {
+            label: "Filter: Show All Messages",
+            category: "View",
+            shortcut: "",
+            action: PaletteAction::ShowAll,
+        },
+        PaletteCommand {
+            label: "Go to Inbox",
+            category: "Navigate",
+            shortcut: "",
+            action: PaletteAction::GoMail,
+        },
+        PaletteCommand {
+            label: "Go to Starred",
+            category: "Navigate",
+            shortcut: "",
+            action: PaletteAction::GoStarred,
+        },
+        PaletteCommand {
+            label: "Open Settings",
+            category: "Settings",
+            shortcut: "Ctrl+,",
+            action: PaletteAction::OpenSettings,
+        },
+        PaletteCommand {
+            label: "Cycle FluxDown Theme",
+            category: "Theme",
+            shortcut: "",
+            action: PaletteAction::CycleTheme,
+        },
+        PaletteCommand {
+            label: "Theme: Graphite",
+            category: "Theme",
+            shortcut: "",
+            action: PaletteAction::ThemePreset(ThemePreset::Graphite),
+        },
+        PaletteCommand {
+            label: "Theme: Default Dark",
+            category: "Theme",
+            shortcut: "",
+            action: PaletteAction::ThemePreset(ThemePreset::DefaultDark),
+        },
+        PaletteCommand {
+            label: "Theme: Default Light",
+            category: "Theme",
+            shortcut: "",
+            action: PaletteAction::ThemePreset(ThemePreset::DefaultLight),
+        },
+        PaletteCommand {
+            label: "Theme: Graphite Light",
+            category: "Theme",
+            shortcut: "",
+            action: PaletteAction::ThemePreset(ThemePreset::GraphiteLight),
+        },
+        PaletteCommand {
+            label: "Theme: Midnight Blue",
+            category: "Theme",
+            shortcut: "",
+            action: PaletteAction::ThemePreset(ThemePreset::MidnightBlue),
+        },
+        PaletteCommand {
+            label: "Theme: Nord",
+            category: "Theme",
+            shortcut: "",
+            action: PaletteAction::ThemePreset(ThemePreset::Nord),
+        },
+    ]
+}
+
+pub fn filtered_commands(query: &str) -> Vec<PaletteCommand> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return all_commands();
+    }
+    all_commands()
+        .into_iter()
+        .filter(|c| c.label.to_lowercase().contains(&q) || c.category.to_lowercase().contains(&q))
+        .collect()
+}
+
+pub fn execute_palette_action(
+    action: PaletteAction,
+    ws: &mut Workspace,
+    cx: &mut Context<Workspace>,
+) {
+    ws.command_palette_open = false;
+    ws.command_palette_query.clear();
+    ws.active_input = super::workspace::ActiveInput::None;
+    match action {
+        PaletteAction::Compose => ws.open_compose(cx),
+        PaletteAction::Reply => ws.open_reply(false, cx),
+        PaletteAction::Archive => ws.archive_selected(cx),
+        PaletteAction::Delete => ws.delete_selected(cx),
+        PaletteAction::Sync => ws.force_sync(cx),
+        PaletteAction::ToggleSidebar => ws.toggle_sidebar(cx),
+        PaletteAction::ShowUnread => ws.set_filter(MailFilter::Unread, cx),
+        PaletteAction::ShowAll => ws.set_filter(MailFilter::All, cx),
+        PaletteAction::GoMail => ws.set_route(ActiveRoute::Mail, cx),
+        PaletteAction::GoStarred => ws.set_route(ActiveRoute::Starred, cx),
+        PaletteAction::OpenSettings => ws.set_route(ActiveRoute::Settings, cx),
+        PaletteAction::CycleTheme => ws.cycle_theme(cx),
+        PaletteAction::ThemePreset(preset) => ws.set_theme(preset, cx),
+    }
+}
+
+/// FluxDown-styled Command Palette overlay (`Ctrl+K`).
 pub struct CommandPalette {
-    workspace: Model<Workspace>,
-    theme: Theme,
-    visible: bool,
-    query: String,
-    commands: Vec<Command>,
-    filtered_commands: Vec<Command>,
-    selected_index: usize,
+    workspace: Entity<Workspace>,
 }
 
 impl CommandPalette {
-    pub fn new(workspace: Model<Workspace>, theme: Theme) -> Self {
-        let commands = vec![
-            Command { name: "New Email".into(), shortcut: "Ctrl+N".into(), category: "Email".into() },
-            Command { name: "Reply".into(), shortcut: "Ctrl+R".into(), category: "Email".into() },
-            Command { name: "Reply All".into(), shortcut: "Ctrl+Shift+R".into(), category: "Email".into() },
-            Command { name: "Forward".into(), shortcut: "Ctrl+F".into(), category: "Email".into() },
-            Command { name: "Delete Email".into(), shortcut: "Del".into(), category: "Email".into() },
-            Command { name: "Archive Email".into(), shortcut: "E".into(), category: "Email".into() },
-            Command { name: "Mark as Read".into(), shortcut: "Ctrl+Shift+U".into(), category: "Email".into() },
-            Command { name: "Mark as Unread".into(), shortcut: "Ctrl+U".into(), category: "Email".into() },
-            Command { name: "Star Email".into(), shortcut: "S".into(), category: "Email".into() },
-            Command { name: "Refresh Inbox".into(), shortcut: "F5".into(), category: "Navigation".into() },
-            Command { name: "Go to Inbox".into(), shortcut: "Ctrl+1".into(), category: "Navigation".into() },
-            Command { name: "Go to Sent".into(), shortcut: "Ctrl+2".into(), category: "Navigation".into() },
-            Command { name: "Go to Drafts".into(), shortcut: "Ctrl+3".into(), category: "Navigation".into() },
-            Command { name: "Go to Trash".into(), shortcut: "Ctrl+4".into(), category: "Navigation".into() },
-            Command { name: "Toggle Sidebar".into(), shortcut: "Ctrl+B".into(), category: "View".into() },
-            Command { name: "Toggle Reading Pane".into(), shortcut: "Ctrl+\\".into(), category: "View".into() },
-            Command { name: "Open Settings".into(), shortcut: "Ctrl+,".into(), category: "Settings".into() },
-            Command { name: "Change Theme".into(), shortcut: "Ctrl+K T".into(), category: "Settings".into() },
-            Command { name: "Account Settings".into(), shortcut: "".into(), category: "Settings".into() },
-            Command { name: "Search Emails".into(), shortcut: "Ctrl+Shift+F".into(), category: "Search".into() },
-        ];
-
-        let filtered = commands.clone();
-        Self {
-            theme,
-            visible: false,
-            query: String::new(),
-            filtered_commands: filtered,
-            commands,
-            selected_index: 0,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn toggle(&mut self) {
-        self.visible = !self.visible;
-        if self.visible {
-            self.query.clear();
-            self.filtered_commands = self.commands.clone();
-            self.selected_index = 0;
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_visible(&self) -> bool {
-        self.visible
-    }
-
-    fn render_command_row(&self, cmd: &Command, index: usize) -> Stateful<Div> {
-        let is_selected = index == self.selected_index;
-        let theme = self.theme.clone();
-        let name = cmd.name.clone();
-        let shortcut = cmd.shortcut.clone();
-        let category = cmd.category.clone();
-        let has_shortcut = !shortcut.is_empty();
-
-        let bg = if is_selected { theme.accent } else { transparent_black() };
-        let text_fg = if is_selected { theme.bg_primary } else { theme.fg_primary };
-        let badge_bg = if is_selected { theme.bg_primary } else { theme.bg_hover };
-        let badge_fg = if is_selected { theme.accent } else { theme.fg_muted };
-
-        let row = h_flex()
-            .id(SharedString::from(format!("cmd-{}", index)))
-            .w_full()
-            .px(px(12.))
-            .py(px(6.))
-            .justify_between()
-            .items_center()
-            .cursor_pointer()
-            .rounded(px(4.))
-            .bg(bg);
-
-        let row = if !is_selected {
-            row.hover(|s: StyleRefinement| s.bg(theme.bg_hover))
-        } else {
-            row
-        };
-
-        let row = row.child(
-            h_flex()
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    div()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(3.))
-                        .bg(badge_bg)
-                        .text_size(px(9.5))
-                        .text_color(badge_fg)
-                        .child(category),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(text_fg)
-                        .child(name),
-                ),
-        );
-
-        if has_shortcut {
-            row.child(
-                div()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(3.))
-                    .bg(badge_bg)
-                    .text_size(px(10.5))
-                    .text_color(badge_fg)
-                    .child(shortcut),
-            )
-        } else {
-            row
-        }
+    pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        Self { workspace }
     }
 }
 
 impl Render for CommandPalette {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.visible {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        if !ws.command_palette_open {
             return div().id("cmd-palette-hidden").into_any_element();
         }
 
-        let commands: Vec<_> = self.filtered_commands.clone();
-        let theme = self.theme.clone();
-        let query_display = if self.query.is_empty() {
-            "Type a command...".to_string()
+        let theme = ws.theme.clone();
+        let query = ws.command_palette_query.clone();
+        let commands = filtered_commands(&query);
+        let selected_index = ws
+            .command_palette_index
+            .min(commands.len().saturating_sub(1));
+        let count = commands.len();
+
+        let ws_backdrop = self.workspace.clone();
+
+        let query_display: SharedString = if query.is_empty() {
+            "Type a command…".into()
         } else {
-            self.query.clone()
+            format!("{query}|").into()
         };
-        let query_color = if self.query.is_empty() { theme.fg_disabled } else { theme.fg_primary };
-        let cmd_count = commands.len();
+        let query_color = if query.is_empty() {
+            theme.text_tertiary
+        } else {
+            theme.text_primary
+        };
 
-        let mut results = v_flex()
-            .id("command-results")
-            .flex_1()
+        let mut list = v_flex()
+            .id("cmd-palette-list")
+            .max_h(px(300.))
             .overflow_y_scroll()
-            .py(px(4.))
-            .px(px(4.));
+            .p(px(6.))
+            .gap(px(2.));
 
-        for (i, cmd) in commands.iter().enumerate() {
-            results = results.child(self.render_command_row(cmd, i));
+        for (idx, cmd) in commands.into_iter().enumerate() {
+            let is_selected = idx == selected_index;
+            let action = cmd.action;
+            let ws_exec = self.workspace.clone();
+            let has_shortcut = !cmd.shortcut.is_empty();
+
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("cmd-item-{idx}")))
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(10.))
+                    .items_center()
+                    .justify_between()
+                    .rounded(theme.radius_md)
+                    .cursor_pointer()
+                    .when(is_selected, |s| s.bg(theme.nav_selected))
+                    .when(!is_selected, |s| s.hover(|h| h.bg(theme.nav_hover)))
+                    .on_click(move |_, _, cx| {
+                        ws_exec.update(cx, |w, cx| execute_palette_action(action, w, cx));
+                    })
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(theme.radius_sm)
+                                    .bg(if is_selected {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.surface_secondary
+                                    })
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_selected {
+                                        theme.accent
+                                    } else {
+                                        theme.text_tertiary
+                                    })
+                                    .child(cmd.category),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child(cmd.label),
+                            ),
+                    )
+                    .when(has_shortcut, |this| {
+                        this.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(theme.radius_sm)
+                                .bg(theme.surface_secondary)
+                                .border_1()
+                                .border_color(theme.hairline)
+                                .text_size(px(10.5))
+                                .text_color(theme.text_tertiary)
+                                .child(cmd.shortcut),
+                        )
+                    }),
+            );
         }
 
         div()
-            .id("cmd-palette-overlay")
+            .id("cmd-palette-backdrop")
             .absolute()
             .inset_0()
+            .bg(theme.backdrop)
             .flex()
             .items_start()
             .justify_center()
-            .pt(px(80.))
-            .bg(hsla(0., 0., 0., 0.4))
+            .pt(px(72.))
+            .on_click(move |_, _, cx| {
+                ws_backdrop.update(cx, |w, cx| w.toggle_command_palette(cx));
+            })
             .child(
                 v_flex()
-                    .w(px(500.))
-                    .max_h(px(400.))
-                    .bg(theme.bg_overlay)
+                    .id("cmd-palette-box")
+                    .w(px(520.))
+                    .bg(theme.surface)
                     .border_1()
-                    .border_color(theme.border_light)
-                    .rounded(px(8.))
+                    .border_color(theme.border)
+                    .rounded(theme.radius_lg)
                     .shadow_lg()
                     .overflow_hidden()
-                    // Search input area
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Search header
                     .child(
                         h_flex()
                             .w_full()
-                            .px(px(12.))
-                            .py(px(10.))
-                            .border_b_1()
-                            .border_color(theme.border)
+                            .h(px(42.))
+                            .px(px(14.))
+                            .gap(px(10.))
                             .items_center()
-                            .gap(px(8.))
+                            .border_b_1()
+                            .border_color(theme.hairline)
                             .child(
                                 div()
-                                    .text_size(px(14.))
-                                    .text_color(theme.fg_muted)
-                                    .child(">"),
+                                    .text_size(px(13.))
+                                    .text_color(theme.accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("›"),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .text_size(px(13.))
                                     .text_color(query_color)
-                                    .child(SharedString::from(query_display)),
+                                    .child(query_display),
                             ),
                     )
-                    // Results
-                    .child(results)
+                    .child(list)
                     // Footer
                     .child(
                         h_flex()
                             .w_full()
+                            .h(px(28.))
                             .px(px(12.))
-                            .py(px(6.))
-                            .border_t_1()
-                            .border_color(theme.border)
+                            .items_center()
                             .justify_between()
+                            .bg(theme.chrome)
+                            .border_t_1()
+                            .border_color(theme.hairline)
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(theme.fg_disabled)
-                                    .child("↑↓ Navigate  ↵ Select  Esc Close"),
+                                    .text_color(theme.text_tertiary)
+                                    .child("↑↓ Navigate · ↵ Run · Esc Close"),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(theme.fg_disabled)
-                                    .child(SharedString::from(format!("{} commands", cmd_count))),
+                                    .text_color(theme.text_tertiary)
+                                    .child(SharedString::from(format!("{count} commands"))),
                             ),
                     ),
             )

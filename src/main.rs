@@ -1,5 +1,5 @@
-use zem::config::Config;
 use zem::backend::BackendService;
+use zem::config::Config;
 
 fn main() {
     let config = match Config::load() {
@@ -10,19 +10,22 @@ fn main() {
         }
     };
 
-    println!("Zem backend starting…");
-    let service = BackendService::start(config);
+    let headless = std::env::args().any(|arg| arg == "--headless");
+    let service = BackendService::start(config.clone());
 
-    // Print events to stdout for now (headless mode)
-    loop {
-        match service.event_rx.recv() {
-            Ok(event) => {
-                println!("[event] {:?}", event);
-            }
-            Err(_) => {
-                eprintln!("Backend channel closed, shutting down.");
-                break;
+    if headless {
+        println!("Zem backend starting in headless mode…");
+        loop {
+            match service.event_rx.recv() {
+                Ok(event) => println!("[event] {event:?}"),
+                Err(_) => {
+                    eprintln!("Backend channel closed, shutting down.");
+                    break;
+                }
             }
         }
+        return;
     }
+
+    zem::ui::run_app(config, service);
 }

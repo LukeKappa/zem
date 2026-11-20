@@ -1,0 +1,385 @@
+use gpui::prelude::*;
+use gpui::*;
+
+use crate::config::Config;
+
+use super::theme::{Theme, ThemePreset};
+use super::workspace::{ActiveRoute, Workspace};
+use super::{h_flex, v_flex};
+
+/// FluxDown-styled Settings view: visual theme preset picker + account / IMAP / SMTP / OAuth panel.
+pub struct SettingsView {
+    workspace: Entity<Workspace>,
+}
+
+impl SettingsView {
+    pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        Self { workspace }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        let theme = ws.theme.clone();
+        let active_preset = theme.preset;
+        let config = ws.config.clone();
+        let connected = ws.connected;
+        let auth_status = ws.auth_status.clone();
+        let config_path: SharedString = Config::path().display().to_string().into();
+
+        let ws_back = self.workspace.clone();
+        let ws_reconnect = self.workspace.clone();
+        let ws_oauth = self.workspace.clone();
+
+        let mut theme_cards = h_flex().flex_wrap().gap(px(12.));
+        for preset in ThemePreset::ALL {
+            let preview = Theme::from_preset(preset);
+            let is_active = preset == active_preset;
+            let ws_pick = self.workspace.clone();
+
+            theme_cards = theme_cards.child(
+                v_flex()
+                    .id(SharedString::from(format!("theme-card-{}", preset.name())))
+                    .w(px(210.))
+                    .p(px(12.))
+                    .gap(px(10.))
+                    .rounded(theme.radius_lg)
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(if is_active {
+                        theme.accent
+                    } else {
+                        theme.border
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.nav_hover))
+                    .on_click(move |_, _, cx| {
+                        ws_pick.update(cx, |w, cx| w.set_theme(preset, cx));
+                    })
+                    // Mini FluxDown shell preview swatch
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(46.))
+                            .rounded(theme.radius_md)
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(preview.border)
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .h_full()
+                                    .bg(preview.chrome)
+                                    .border_r_1()
+                                    .border_color(preview.hairline)
+                                    .flex()
+                                    .items_start()
+                                    .justify_center()
+                                    .pt(px(8.))
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(preview.accent),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(64.))
+                                    .h_full()
+                                    .p(px(6.))
+                                    .gap(px(4.))
+                                    .bg(preview.background)
+                                    .border_r_1()
+                                    .border_color(preview.hairline)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.))
+                                            .rounded(px(2.))
+                                            .bg(preview.nav_selected),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(40.))
+                                            .h(px(5.))
+                                            .rounded(px(2.))
+                                            .bg(preview.surface_secondary),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .h_full()
+                                    .p(px(6.))
+                                    .gap(px(4.))
+                                    .bg(preview.surface)
+                                    .child(
+                                        div()
+                                            .w(px(48.))
+                                            .h(px(6.))
+                                            .rounded(px(2.))
+                                            .bg(preview.text_primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(4.))
+                                            .rounded(px(2.))
+                                            .bg(preview.text_tertiary),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(60.))
+                                            .h(px(4.))
+                                            .rounded(px(2.))
+                                            .bg(preview.text_tertiary),
+                                    ),
+                            ),
+                    )
+                    // Label + active badge
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(preset.name()),
+                                    )
+                                    .when(is_active, |this| {
+                                        this.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(theme.radius_sm)
+                                                .bg(theme.accent_soft)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent)
+                                                .child("Active"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.text_tertiary)
+                                    .child(preset.description()),
+                            ),
+                    ),
+            );
+        }
+
+        let info_row = |label: &'static str, value: String| {
+            h_flex()
+                .w_full()
+                .py(px(8.))
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(theme.hairline)
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_secondary)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_primary)
+                        .child(SharedString::from(value)),
+                )
+        };
+
+        let smtp_summary = match &config.smtp {
+            Some(s) => format!("{}:{} ({:?})", s.host, s.port, s.encryption),
+            None => "Not configured".into(),
+        };
+        let oauth_summary = match &config.oauth {
+            Some(o) => format!("{:?}", o.provider),
+            None => "Not configured (using password command)".into(),
+        };
+
+        v_flex()
+            .id("settings-view")
+            .flex_1()
+            .h_full()
+            .bg(theme.background)
+            .overflow_y_scroll()
+            .px(px(32.))
+            .py(px(24.))
+            .gap(px(24.))
+            // Header
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_tertiary)
+                                    .child("Appearance, theme presets, and mail server configuration."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-back-btn")
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded(theme.radius_md)
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(theme.text_primary)
+                            .hover(|s| s.bg(theme.nav_hover))
+                            .on_click(move |_, _, cx| {
+                                ws_back.update(cx, |w, cx| w.set_route(ActiveRoute::Mail, cx));
+                            })
+                            .child("← Back to Mail"),
+                    ),
+            )
+            // Appearance / Themes section
+            .child(
+                v_flex()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_tertiary)
+                            .child("APPEARANCE · FLUXDOWN THEME PRESETS"),
+                    )
+                    .child(theme_cards),
+            )
+            // Account & Connection section
+            .child(
+                v_flex()
+                    .gap(px(10.))
+                    .max_w(px(660.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_tertiary)
+                            .child("ACCOUNT & CONNECTION"),
+                    )
+                    .child(
+                        v_flex()
+                            .p(px(16.))
+                            .rounded(theme.radius_lg)
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(info_row("Account Name", config.account.name.clone()))
+                            .child(info_row("Email Address", config.account.email.clone()))
+                            .child(info_row(
+                                "IMAP Server",
+                                format!(
+                                    "{}:{} ({:?})",
+                                    config.imap.host, config.imap.port, config.imap.encryption
+                                ),
+                            ))
+                            .child(info_row("SMTP Server", smtp_summary))
+                            .child(info_row("Authentication", oauth_summary))
+                            .child(info_row(
+                                "Connection Status",
+                                if connected {
+                                    "Connected".into()
+                                } else {
+                                    "Disconnected / Preview Mode".into()
+                                },
+                            ))
+                            .child(
+                                h_flex()
+                                    .pt(px(14.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id("settings-oauth-btn")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .rounded(theme.radius_md)
+                                            .bg(theme.accent)
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.accent_foreground)
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(move |_, _, cx| {
+                                                ws_oauth.update(cx, |w, cx| {
+                                                    w.start_oauth_signin(cx);
+                                                });
+                                            })
+                                            .child("Sign in with OAuth"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-reconnect-btn")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .rounded(theme.radius_md)
+                                            .bg(theme.surface_secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .text_color(theme.text_primary)
+                                            .hover(|s| s.bg(theme.nav_selected))
+                                            .on_click(move |_, _, cx| {
+                                                ws_reconnect.update(cx, |w, cx| w.reconnect(cx));
+                                            })
+                                            .child("Reconnect IMAP"),
+                                    ),
+                            )
+                            .when_some(auth_status, |this, status| {
+                                this.child(
+                                    div()
+                                        .pt(px(10.))
+                                        .text_size(px(12.))
+                                        .text_color(theme.info)
+                                        .child(SharedString::from(status)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .pt(px(12.))
+                                    .text_size(px(11.))
+                                    .text_color(theme.text_tertiary)
+                                    .child(SharedString::from(format!(
+                                        "Config file: {config_path}"
+                                    ))),
+                            ),
+                    ),
+            )
+    }
+}
