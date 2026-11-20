@@ -390,6 +390,15 @@ impl Render for Sidebar {
                         ),
                 )
             })
+            .with_animation(
+                "sidebar-expand-anim",
+                Animation::new(std::time::Duration::from_millis(130))
+                    .with_easing(ease_in_out),
+                move |el, delta| {
+                    let w = f32::from(theme.sidebar_width);
+                    el.w(px(w * delta)).opacity(delta)
+                },
+            )
             .into_any_element()
     }
 }

@@ -377,6 +377,8 @@ impl Render for EmailViewer {
         let show_remote = self.show_remote_images;
         let show_raw = self.show_raw_text;
 
+        let viewer_anim_id = SharedString::from(format!("viewer-anim-{}", env.id));
+
         v_flex()
             .id("email-viewer")
             .flex_1()
@@ -500,7 +502,7 @@ impl Render for EmailViewer {
                             )),
                     ),
             )
-            // Scrollable message content
+            // Scrollable message content with fast fade/slide transition
             .child(
                 v_flex()
                     .id("email-viewer-scroll")
@@ -603,7 +605,13 @@ impl Render for EmailViewer {
                             ),
                     )
                     // Message body
-                    .child(body_view),
+                    .child(body_view)
+                    .with_animation(
+                        viewer_anim_id,
+                        Animation::new(std::time::Duration::from_millis(110))
+                            .with_easing(ease_in_out),
+                        |el, delta| el.opacity(delta).mt(px(6.0 * (1.0 - delta))),
+                    ),
             )
             .into_any_element()
     }

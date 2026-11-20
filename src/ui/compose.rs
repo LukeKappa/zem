@@ -314,6 +314,12 @@ impl Render for ComposeModal {
                                             .child("Send Message"),
                                     ),
                             ),
+                    )
+                    .with_animation(
+                        "compose-dialog-anim",
+                        Animation::new(std::time::Duration::from_millis(120))
+                            .with_easing(ease_in_out),
+                        |el, delta| el.opacity(delta).mt(px(12.0 * (1.0 - delta))),
                     ),
             )
             .into_any_element()

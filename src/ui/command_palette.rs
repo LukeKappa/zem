@@ -366,6 +366,12 @@ impl Render for CommandPalette {
                                     .text_color(theme.text_tertiary)
                                     .child(SharedString::from(format!("{count} commands"))),
                             ),
+                    )
+                    .with_animation(
+                        "cmd-palette-anim",
+                        Animation::new(std::time::Duration::from_millis(100))
+                            .with_easing(ease_in_out),
+                        |el, delta| el.opacity(delta).mt(px(10.0 * (1.0 - delta))),
                     ),
             )
             .into_any_element()
