@@ -35,18 +35,20 @@ pub fn build_account_config(config: &Config) -> Arc<LibAccountConfig> {
 /// Determine the IMAP auth config — OAuth if tokens provided, otherwise password_command.
 /// Takes pre-loaded tokens to avoid calling keyring inside an async runtime.
 fn build_imap_auth(config: &Config, tokens: Option<&Tokens>) -> ImapAuthConfig {
-    // Use pre-loaded tokens if available
-    if config.oauth.is_some() {
-        if let Some(tokens) = tokens {
-            return ImapAuthConfig::OAuth2(OAuth2Config {
-                method: OAuth2Method::XOAuth2,
-                access_token: Secret::new_raw(tokens.access_token.clone()),
-                refresh_token: Secret::new_raw(
-                    tokens.refresh_token.clone().unwrap_or_default(),
-                ),
-                ..Default::default()
-            });
-        }
+    if let (Some(oauth_cfg), Some(tokens)) = (&config.oauth, tokens) {
+        return ImapAuthConfig::OAuth2(OAuth2Config {
+            method: OAuth2Method::XOAuth2,
+            client_id: oauth_cfg.client_id.clone(),
+            client_secret: Some(Secret::new_raw(oauth_cfg.client_secret.clone())),
+            auth_url: oauth_cfg.provider.auth_url().to_string(),
+            token_url: oauth_cfg.provider.token_url().to_string(),
+            access_token: Secret::new_raw(tokens.access_token.clone()),
+            refresh_token: Secret::new_raw(
+                tokens.refresh_token.clone().unwrap_or_default(),
+            ),
+            pkce: true,
+            ..Default::default()
+        });
     }
 
     // Fallback to password_command
@@ -61,18 +63,20 @@ fn build_imap_auth(config: &Config, tokens: Option<&Tokens>) -> ImapAuthConfig {
 /// Determine the SMTP auth config — OAuth if tokens provided, otherwise password_command.
 /// Takes pre-loaded tokens to avoid calling keyring inside an async runtime.
 fn build_smtp_auth(config: &Config, smtp_password_cmd: &Option<String>, tokens: Option<&Tokens>) -> SmtpAuthConfig {
-    // Use pre-loaded tokens if available
-    if config.oauth.is_some() {
-        if let Some(tokens) = tokens {
-            return SmtpAuthConfig::OAuth2(OAuth2Config {
-                method: OAuth2Method::XOAuth2,
-                access_token: Secret::new_raw(tokens.access_token.clone()),
-                refresh_token: Secret::new_raw(
-                    tokens.refresh_token.clone().unwrap_or_default(),
-                ),
-                ..Default::default()
-            });
-        }
+    if let (Some(oauth_cfg), Some(tokens)) = (&config.oauth, tokens) {
+        return SmtpAuthConfig::OAuth2(OAuth2Config {
+            method: OAuth2Method::XOAuth2,
+            client_id: oauth_cfg.client_id.clone(),
+            client_secret: Some(Secret::new_raw(oauth_cfg.client_secret.clone())),
+            auth_url: oauth_cfg.provider.auth_url().to_string(),
+            token_url: oauth_cfg.provider.token_url().to_string(),
+            access_token: Secret::new_raw(tokens.access_token.clone()),
+            refresh_token: Secret::new_raw(
+                tokens.refresh_token.clone().unwrap_or_default(),
+            ),
+            pkce: true,
+            ..Default::default()
+        });
     }
 
     // Fallback to password_command

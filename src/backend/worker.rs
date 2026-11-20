@@ -77,13 +77,13 @@ impl IdleTask {
 /// `initial_tokens` are pre-loaded from the keyring BEFORE the async runtime started.
 /// `cache` is the local SQLite email cache (optional — gracefully degrades if None).
 pub async fn worker_loop(
-    config: Config,
+    mut config: Config,
     cmd_rx: flume::Receiver<BackendCommand>,
     event_tx: flume::Sender<BackendEvent>,
-    initial_tokens: Option<Tokens>,
+    mut initial_tokens: Option<Tokens>,
     cache: Option<EmailCache>,
 ) {
-    let account_config = build_account_config(&config);
+    let mut account_config = build_account_config(&config);
 
     // ── Initial connection ─────────────────────────────────────────
     let (imap_ctx, account_config_ref) =
@@ -93,9 +93,24 @@ pub async fn worker_loop(
         .await
         .ok();
 
-    let mut smtp_backend =
-        build_smtp_backend(&config, account_config.clone(), &event_tx, initial_tokens.as_ref())
-            .await;
+    // If initial IMAP connect failed and we have an OAuth refresh token, refresh and retry once.
+    if imap_backend.is_none() {
+        if let Some(refreshed) = try_refresh_tokens(&config, initial_tokens.as_ref(), &event_tx).await {
+            initial_tokens = Some(refreshed);
+            let (imap_ctx, account_config_ref) =
+                build_imap_context(&config, account_config.clone(), initial_tokens.as_ref());
+            imap_backend = BackendBuilder::new(account_config_ref, imap_ctx)
+                .build()
+                .await
+                .ok();
+        }
+    }
+
+    let mut smtp_backend = if imap_backend.is_some() {
+        build_smtp_backend(&config, account_config.clone(), &event_tx, initial_tokens.as_ref()).await
+    } else {
+        None
+    };
 
     // Track the currently selected folder for smarter syncing.
     let mut active_folder = String::from("INBOX");
@@ -154,6 +169,7 @@ pub async fn worker_loop(
                         &mut imap_backend, &mut smtp_backend,
                         cache.as_ref(), &active_folder,
                         &mut backoff_secs,
+                        false,
                     ).await;
                 }
             }
@@ -163,12 +179,30 @@ pub async fn worker_loop(
                     Err(_) => break,
                 };
                 match cmd {
-                    BackendCommand::Reconnect => {
+                    BackendCommand::UpdateConfig(new_config) => {
+                        config = new_config;
+                        account_config = build_account_config(&config);
+                        backoff_secs = 1;
+                        idle_task.stop();
                         attempt_reconnect(
                             &config, &account_config, &event_tx,
                             &mut imap_backend, &mut smtp_backend,
                             cache.as_ref(), &active_folder,
                             &mut backoff_secs,
+                            true,
+                        ).await;
+                        if let Some(ref imap) = imap_backend {
+                            idle_task.restart(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                        }
+                    }
+                    BackendCommand::Reconnect => {
+                        backoff_secs = 1;
+                        attempt_reconnect(
+                            &config, &account_config, &event_tx,
+                            &mut imap_backend, &mut smtp_backend,
+                            cache.as_ref(), &active_folder,
+                            &mut backoff_secs,
+                            true,
                         ).await;
                         if let Some(ref imap) = imap_backend {
                             idle_task.restart(imap.context.clone(), active_folder.clone(), idle_tx.clone());
@@ -251,6 +285,48 @@ pub async fn worker_loop(
 
 // ── Reconnect with exponential backoff ─────────────────────────────
 
+/// Attempt to refresh an expired OAuth access token using the saved refresh token.
+async fn try_refresh_tokens(
+    config: &Config,
+    tokens: Option<&Tokens>,
+    event_tx: &flume::Sender<BackendEvent>,
+) -> Option<Tokens> {
+    let oauth_cfg = config.oauth.as_ref().filter(|o| o.is_configured())?;
+    let refresh_token = tokens?.refresh_token.as_deref().filter(|s| !s.is_empty())?;
+    let existing_email = tokens
+        .and_then(|t| t.email.clone())
+        .or_else(|| Some(config.account.email.clone()));
+
+    let _ = event_tx.send(BackendEvent::Status("Refreshing OAuth token…".into()));
+
+    match crate::auth::oauth::refresh_access_token(
+        &oauth_cfg.client_id,
+        &oauth_cfg.client_secret,
+        &oauth_cfg.provider,
+        refresh_token,
+        existing_email,
+    )
+    .await
+    {
+        Ok(refreshed) => {
+            let save_email = refreshed
+                .email
+                .clone()
+                .unwrap_or_else(|| config.account.email.clone());
+            let save_copy = refreshed.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = token_store::save_tokens(&save_email, &save_copy);
+            })
+            .await;
+            Some(refreshed)
+        }
+        Err(e) => {
+            let _ = event_tx.send(BackendEvent::Error(format!("OAuth refresh failed: {e}")));
+            None
+        }
+    }
+}
+
 async fn attempt_reconnect(
     config: &Config,
     account_config: &std::sync::Arc<email::account::config::AccountConfig>,
@@ -260,16 +336,22 @@ async fn attempt_reconnect(
     cache: Option<&EmailCache>,
     active_folder: &str,
     backoff_secs: &mut u64,
+    immediate: bool,
 ) {
-    let _ = event_tx.send(BackendEvent::Status(format!("reconnecting (backoff {}s)…", backoff_secs)));
-
-    tokio::time::sleep(std::time::Duration::from_secs(*backoff_secs)).await;
+    if !immediate {
+        let _ = event_tx.send(BackendEvent::Status(format!(
+            "Reconnecting (backoff {}s)…",
+            backoff_secs
+        )));
+        tokio::time::sleep(std::time::Duration::from_secs(*backoff_secs)).await;
+    } else {
+        let _ = event_tx.send(BackendEvent::Status("Connecting to IMAP…".into()));
+    }
 
     // Reload tokens — must use spawn_blocking for keyring/zbus
     let config_email = config.account.email.clone();
-    let fresh_tokens = tokio::task::spawn_blocking(move || {
-        let email = token_store::load_stored_email()
-            .unwrap_or(config_email);
+    let mut fresh_tokens = tokio::task::spawn_blocking(move || {
+        let email = token_store::load_stored_email().unwrap_or(config_email);
         token_store::load_tokens(&email)
     })
     .await
@@ -278,7 +360,19 @@ async fn attempt_reconnect(
 
     let (imap_ctx, account_config_ref) =
         build_imap_context(config, account_config.clone(), fresh_tokens.as_ref());
-    match BackendBuilder::new(account_config_ref, imap_ctx).build().await {
+    let mut build_res = BackendBuilder::new(account_config_ref, imap_ctx).build().await;
+
+    // If IMAP connection failed and we have an OAuth refresh token, refresh and retry once.
+    if build_res.is_err() {
+        if let Some(refreshed) = try_refresh_tokens(config, fresh_tokens.as_ref(), event_tx).await {
+            fresh_tokens = Some(refreshed);
+            let (imap_ctx, account_config_ref) =
+                build_imap_context(config, account_config.clone(), fresh_tokens.as_ref());
+            build_res = BackendBuilder::new(account_config_ref, imap_ctx).build().await;
+        }
+    }
+
+    match build_res {
         Ok(b) => {
             *imap_backend = Some(b);
             *smtp_backend = build_smtp_backend(
@@ -286,7 +380,8 @@ async fn attempt_reconnect(
                 account_config.clone(),
                 event_tx,
                 fresh_tokens.as_ref(),
-            ).await;
+            )
+            .await;
 
             let _ = event_tx.send(BackendEvent::ConnectionReady);
             *backoff_secs = 1; // reset on success

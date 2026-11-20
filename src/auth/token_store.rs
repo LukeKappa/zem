@@ -1,6 +1,11 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
 const SERVICE: &str = "zem-oauth";
 
 /// Saved OAuth tokens.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -8,10 +13,58 @@ pub struct Tokens {
     pub email: Option<String>,
 }
 
-/// Save tokens to the OS keyring, keyed by email.
-/// Also stores the email itself so we can retrieve it on next startup.
+fn fallback_path() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("zem")
+        .join("oauth_tokens.json")
+}
+
+fn save_fallback(tokens: &Tokens) -> Result<(), String> {
+    let path = fallback_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create token dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(tokens).map_err(|e| format!("serialize tokens: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("write token file: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(())
+}
+
+fn load_fallback() -> Option<Tokens> {
+    let raw = std::fs::read_to_string(fallback_path()).ok()?;
+    serde_json::from_str::<Tokens>(&raw).ok()
+}
+
+fn clear_fallback() {
+    let _ = std::fs::remove_file(fallback_path());
+}
+
+/// Save tokens to the OS keyring, with a persistent local fallback file if the keyring
+/// is unavailable or rejects long OAuth tokens (e.g., Windows Credential Manager limits).
 pub fn save_tokens(email: &str, tokens: &Tokens) -> Result<(), String> {
-    // Save the account email so we know which account is logged in
+    let mut normalized = tokens.clone();
+    if normalized.email.is_none() {
+        normalized.email = Some(email.to_string());
+    }
+
+    let keyring_ok = save_to_keyring(email, &normalized).is_ok();
+    let fallback_res = save_fallback(&normalized);
+
+    if keyring_ok || fallback_res.is_ok() {
+        Ok(())
+    } else {
+        Err(fallback_res.unwrap_err())
+    }
+}
+
+fn save_to_keyring(email: &str, tokens: &Tokens) -> Result<(), String> {
     let email_entry = keyring::Entry::new(&format!("{SERVICE}-email"), "default")
         .map_err(|e| format!("keyring entry error: {e}"))?;
     email_entry
@@ -35,29 +88,46 @@ pub fn save_tokens(email: &str, tokens: &Tokens) -> Result<(), String> {
     Ok(())
 }
 
-/// Load the stored account email (the email we discovered via OAuth).
+/// Load the stored account email (the email discovered via OAuth).
 pub fn load_stored_email() -> Option<String> {
-    let entry = keyring::Entry::new(&format!("{SERVICE}-email"), "default").ok()?;
-    entry.get_password().ok()
+    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-email"), "default") {
+        if let Ok(email) = entry.get_password() {
+            if !email.trim().is_empty() {
+                return Some(email);
+            }
+        }
+    }
+    load_fallback().and_then(|t| t.email)
 }
 
-/// Load tokens from the OS keyring for the given email.
+/// Load tokens from the OS keyring (or fallback store) for the given email.
 pub fn load_tokens(email: &str) -> Option<Tokens> {
-    let access_entry = keyring::Entry::new(&format!("{SERVICE}-access"), email).ok()?;
-    let access_token = access_entry.get_password().ok()?;
+    if let Ok(access_entry) = keyring::Entry::new(&format!("{SERVICE}-access"), email) {
+        if let Ok(access_token) = access_entry.get_password() {
+            if !access_token.trim().is_empty() {
+                let refresh_token = keyring::Entry::new(&format!("{SERVICE}-refresh"), email)
+                    .ok()
+                    .and_then(|e| e.get_password().ok())
+                    .or_else(|| load_fallback().and_then(|t| t.refresh_token));
 
-    let refresh_token = keyring::Entry::new(&format!("{SERVICE}-refresh"), email)
-        .ok()
-        .and_then(|e| e.get_password().ok());
+                return Some(Tokens {
+                    access_token,
+                    refresh_token,
+                    email: Some(email.to_string()),
+                });
+            }
+        }
+    }
 
-    Some(Tokens {
-        access_token,
-        refresh_token,
-        email: Some(email.to_string()),
+    load_fallback().filter(|t| {
+        t.email
+            .as_deref()
+            .map(|e| e.eq_ignore_ascii_case(email) || email == "you@example.com")
+            .unwrap_or(true)
     })
 }
 
-/// Delete tokens from the OS keyring.
+/// Delete tokens from both the OS keyring and the local fallback file.
 pub fn clear_tokens(email: &str) {
     if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-access"), email) {
         let _ = entry.delete_credential();
@@ -68,4 +138,5 @@ pub fn clear_tokens(email: &str) {
     if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-email"), "default") {
         let _ = entry.delete_credential();
     }
+    clear_fallback();
 }

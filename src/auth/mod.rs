@@ -9,7 +9,7 @@ use crate::config::Config;
 pub enum AuthEvent {
     /// Progress status update.
     Status(String),
-    /// Authentication succeeded — tokens stored in keyring.
+    /// Authentication succeeded — tokens stored in keyring / token store.
     Success { email: String },
     /// Authentication failed.
     Failed(String),
@@ -28,30 +28,34 @@ impl AuthService {
         let client_id = oauth_cfg.client_id.clone();
         let client_secret = oauth_cfg.client_secret.clone();
         let provider = oauth_cfg.provider.clone();
+        let redirect_uri = oauth_cfg.redirect_uri.clone();
         let email = config.account.email.clone();
 
         let (event_tx, event_rx) = flume::unbounded::<AuthEvent>();
 
         std::thread::spawn(move || {
-            // Build a SEPARATE tokio runtime on this thread.
-            // This avoids the zbus "cannot start a runtime from within a runtime" panic.
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("tokio runtime for auth");
 
             let tokens_result = rt.block_on(async {
-                oauth::run_oauth_flow(&client_id, &client_secret, &provider, &event_tx).await
+                oauth::run_oauth_flow(
+                    &client_id,
+                    &client_secret,
+                    &provider,
+                    redirect_uri.as_deref(),
+                    &event_tx,
+                )
+                .await
             });
 
-            // Save tokens SYNCHRONOUSLY — outside of any async runtime —
-            // so keyring/zbus can safely create its own internal runtime.
+            // Save tokens synchronously outside any async runtime
             match tokens_result {
                 Ok(tokens) => {
-                    // Use the email discovered from OAuth (userinfo), or fall back to config email
                     let real_email = tokens.email.clone().unwrap_or(email);
 
-                    let _ = event_tx.send(AuthEvent::Status("saving credentials…".into()));
+                    let _ = event_tx.send(AuthEvent::Status("Saving credentials…".into()));
                     match token_store::save_tokens(&real_email, &tokens) {
                         Ok(()) => {
                             let _ = event_tx.send(AuthEvent::Success { email: real_email });

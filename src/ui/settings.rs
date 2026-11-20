@@ -27,11 +27,16 @@ impl Render for SettingsView {
         let config = ws.config.clone();
         let connected = ws.connected;
         let auth_status = ws.auth_status.clone();
+        let last_error = ws.last_error.clone();
+        let oauth_configured = config.has_valid_oauth();
         let config_path: SharedString = Config::path().display().to_string().into();
 
         let ws_back = self.workspace.clone();
+        let ws_import = self.workspace.clone();
         let ws_reconnect = self.workspace.clone();
         let ws_oauth = self.workspace.clone();
+        let ws_signout = self.workspace.clone();
+        let ws_open_cfg = self.workspace.clone();
 
         let mut theme_cards = h_flex().flex_wrap().gap(px(12.));
         for preset in ThemePreset::ALL {
@@ -206,7 +211,15 @@ impl Render for SettingsView {
             None => "Not configured".into(),
         };
         let oauth_summary = match &config.oauth {
-            Some(o) => format!("{:?}", o.provider),
+            Some(o) if o.is_configured() => {
+                let short_id = if o.client_id.len() > 28 {
+                    format!("{}…", &o.client_id[..28])
+                } else {
+                    o.client_id.clone()
+                };
+                format!("{:?} OAuth ({short_id})", o.provider)
+            }
+            Some(_) => "Not configured — click \"Import Google OAuth JSON…\" below".into(),
             None => "Not configured (using password command)".into(),
         };
 
@@ -280,7 +293,7 @@ impl Render for SettingsView {
             .child(
                 v_flex()
                     .gap(px(10.))
-                    .max_w(px(660.))
+                    .max_w(px(700.))
                     .child(
                         div()
                             .text_size(px(11.5))
@@ -316,29 +329,79 @@ impl Render for SettingsView {
                             ))
                             .child(
                                 h_flex()
+                                    .flex_wrap()
                                     .pt(px(14.))
                                     .gap(px(8.))
                                     .items_center()
+                                    .child(
+                                        div()
+                                            .id("settings-import-oauth-btn")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .rounded(theme.radius_md)
+                                            .bg(if oauth_configured {
+                                                theme.surface_secondary
+                                            } else {
+                                                theme.accent
+                                            })
+                                            .border_1()
+                                            .border_color(if oauth_configured {
+                                                theme.border
+                                            } else {
+                                                theme.accent
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if oauth_configured {
+                                                theme.text_primary
+                                            } else {
+                                                theme.accent_foreground
+                                            })
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(move |_, _, cx| {
+                                                ws_import.update(cx, |w, cx| {
+                                                    w.import_google_oauth_json(cx);
+                                                });
+                                            })
+                                            .child("Import Google OAuth JSON…"),
+                                    )
                                     .child(
                                         div()
                                             .id("settings-oauth-btn")
                                             .h(px(30.))
                                             .px(px(12.))
                                             .rounded(theme.radius_md)
-                                            .bg(theme.accent)
+                                            .bg(if oauth_configured {
+                                                theme.accent
+                                            } else {
+                                                theme.surface_secondary
+                                            })
+                                            .border_1()
+                                            .border_color(if oauth_configured {
+                                                theme.accent
+                                            } else {
+                                                theme.border
+                                            })
                                             .flex()
                                             .items_center()
                                             .cursor_pointer()
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.accent_foreground)
+                                            .text_color(if oauth_configured {
+                                                theme.accent_foreground
+                                            } else {
+                                                theme.text_secondary
+                                            })
                                             .hover(|s| s.opacity(0.9))
                                             .on_click(move |_, _, cx| {
                                                 ws_oauth.update(cx, |w, cx| {
                                                     w.start_oauth_signin(cx);
                                                 });
                                             })
-                                            .child("Sign in with OAuth"),
+                                            .child("Sign in with Google"),
                                     )
                                     .child(
                                         div()
@@ -359,15 +422,70 @@ impl Render for SettingsView {
                                                 ws_reconnect.update(cx, |w, cx| w.reconnect(cx));
                                             })
                                             .child("Reconnect IMAP"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-signout-btn")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .rounded(theme.radius_md)
+                                            .bg(theme.surface_secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .text_color(theme.danger)
+                                            .hover(|s| s.bg(theme.nav_selected))
+                                            .on_click(move |_, _, cx| {
+                                                ws_signout.update(cx, |w, cx| w.sign_out_oauth(cx));
+                                            })
+                                            .child("Sign Out"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-open-config-btn")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .rounded(theme.radius_md)
+                                            .bg(theme.surface_secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .text_color(theme.text_secondary)
+                                            .hover(|s| {
+                                                s.bg(theme.nav_selected)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                ws_open_cfg
+                                                    .update(cx, |w, cx| w.open_config_file(cx));
+                                            })
+                                            .child("Open config.toml"),
                                     ),
                             )
                             .when_some(auth_status, |this, status| {
+                                let is_err = status.to_lowercase().contains("fail")
+                                    || status.to_lowercase().contains("not configured");
                                 this.child(
                                     div()
                                         .pt(px(10.))
                                         .text_size(px(12.))
-                                        .text_color(theme.info)
+                                        .text_color(if is_err { theme.danger } else { theme.info })
                                         .child(SharedString::from(status)),
+                                )
+                            })
+                            .when_some(last_error, |this, err| {
+                                this.child(
+                                    div()
+                                        .pt(px(6.))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.danger)
+                                        .child(SharedString::from(format!("Last error: {err}"))),
                                 )
                             })
                             .child(
@@ -376,7 +494,7 @@ impl Render for SettingsView {
                                     .text_size(px(11.))
                                     .text_color(theme.text_tertiary)
                                     .child(SharedString::from(format!(
-                                        "Config file: {config_path}"
+                                        "Config file: {config_path}  (or drop client_secret_*.json into this folder)"
                                     ))),
                             ),
                     ),

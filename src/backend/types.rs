@@ -32,6 +32,7 @@ pub enum PendingAction {
 
 /// Commands the UI sends to the backend worker thread.
 pub enum BackendCommand {
+    UpdateConfig(crate::config::Config),
     Reconnect,
     ListFolders,
     ListEnvelopes { folder: String },

@@ -650,10 +650,55 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn import_google_oauth_json(&mut self, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Google OAuth client_secret_*.json".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| match ws.config.import_google_oauth_json(&path) {
+                Ok(short_id) => {
+                    ws.last_error = None;
+                    ws.auth_status = Some(format!(
+                        "Imported Google OAuth credentials ({short_id}). Click \"Sign in with Google\" to authenticate."
+                    ));
+                    let _ = ws
+                        .cmd_tx
+                        .send(BackendCommand::UpdateConfig(ws.config.clone()));
+                    cx.notify();
+                }
+                Err(err) => {
+                    ws.auth_status = Some(format!("Failed to import JSON: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn start_oauth_signin(&mut self, cx: &mut Context<Self>) {
+        if !self.config.has_valid_oauth() {
+            self.auth_status = Some(
+                "OAuth credentials not configured yet. Click \"Import Google OAuth JSON…\" to load your client_secret_*.json file."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+
         match AuthService::start(&self.config) {
             Some(auth) => {
-                self.auth_status = Some("Opening browser for OAuth sign-in…".into());
+                self.last_error = None;
+                self.auth_status = Some("Opening browser for Google sign-in…".into());
                 let rx = auth.event_rx;
                 cx.spawn(async move |this, cx| {
                     while let Ok(ev) = rx.recv_async().await {
@@ -669,10 +714,29 @@ impl Workspace {
             }
             None => {
                 self.auth_status =
-                    Some("No [oauth] section configured in ~/.config/zem/config.toml".into());
+                    Some("No [oauth] section configured. Import your Google OAuth JSON above.".into());
             }
         }
         cx.notify();
+    }
+
+    pub fn sign_out_oauth(&mut self, cx: &mut Context<Self>) {
+        let email = self.config.account.email.clone();
+        std::thread::spawn(move || {
+            crate::auth::token_store::clear_tokens(&email);
+        });
+        self.connected = false;
+        self.auth_status = Some("Signed out — stored OAuth tokens cleared.".into());
+        self.status_message = "Signed out".into();
+        cx.notify();
+    }
+
+    pub fn open_config_file(&mut self, cx: &mut Context<Self>) {
+        let path = Config::path();
+        if let Err(e) = open::that(&path) {
+            self.auth_status = Some(format!("Could not open {}: {e}", path.display()));
+            cx.notify();
+        }
     }
 
     pub fn handle_text_input(&mut self, text: &str, cx: &mut Context<Self>) {
