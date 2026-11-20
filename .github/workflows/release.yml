@@ -22,19 +22,19 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive_ext: tar.gz
+            artifact_pattern: zem-x86_64-unknown-linux-gnu.tar.gz*
             bin_name: zem
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive_ext: zip
+            artifact_pattern: zem-setup-x86_64.exe*
             bin_name: zem.exe
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive_ext: tar.gz
+            artifact_pattern: zem-aarch64-apple-darwin.tar.gz*
             bin_name: zem
           - os: macos-latest
             target: x86_64-apple-darwin
-            archive_ext: tar.gz
+            artifact_pattern: zem-x86_64-apple-darwin.tar.gz*
             bin_name: zem
 
     steps:
@@ -72,23 +72,45 @@ jobs:
           tar -czf "zem-${{ matrix.target }}.tar.gz" -C dist "${{ matrix.bin_name }}"
           shasum -a 256 "zem-${{ matrix.target }}.tar.gz" > "zem-${{ matrix.target }}.tar.gz.sha256"
 
-      - name: Package archive (Windows)
+      - name: Build Windows Setup installer (.exe)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $isccPath = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = $defaultPath
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+
+          $version = if ($env:GITHUB_REF_NAME -match '^v(.+)$') {
+            $Matches[1]
+          } else {
+            (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          }
+
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.bin_name }}"
-          Compress-Archive -Path "dist/${{ matrix.bin_name }}" -DestinationPath "zem-${{ matrix.target }}.zip"
-          $hash = (Get-FileHash "zem-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  zem-${{ matrix.target }}.zip" | Out-File -Encoding ascii "zem-${{ matrix.target }}.zip.sha256"
+          $exePath = (Resolve-Path "target\${{ matrix.target }}\release\zem.exe").Path
+          $outDir = (Resolve-Path "dist").Path
+
+          & $isccPath "/DMyAppVersion=$version" "/DMyAppExePath=$exePath" "/DMyOutputDir=$outDir" "installer\windows\zem.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Move-Item "dist\zem-setup-x86_64.exe" "zem-setup-x86_64.exe"
+          $hash = (Get-FileHash "zem-setup-x86_64.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  zem-setup-x86_64.exe" | Out-File -Encoding ascii "zem-setup-x86_64.exe.sha256"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: zem-${{ matrix.target }}
-          path: |
-            zem-${{ matrix.target }}.${{ matrix.archive_ext }}
-            zem-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
+          path: ${{ matrix.artifact_pattern }}
 
   publish:
     name: Publish GitHub Release
