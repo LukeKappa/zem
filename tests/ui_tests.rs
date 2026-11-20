@@ -114,3 +114,32 @@ fn google_oauth_json_parsing_installed_and_web() {
     };
     assert!(valid.is_configured());
 }
+
+#[test]
+fn rich_email_html_and_cid_parsing() {
+    use zem::ui::rich_body::{InlineImageData, RichBlock, RichDocument, RichEmailPayload, RichImageSource};
+
+    // 1x1 transparent PNG
+    let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let payload = RichEmailPayload {
+        html: Some(
+            "<h1>Hello &amp; Welcome</h1><p>Check <a href=\"https://example.com\">this link</a></p><img src=\"cid:logo123\" alt=\"Logo\"><img src=\"https://cdn.example.com/banner.png\" alt=\"Banner\">".into(),
+        ),
+        text: Some("Hello & Welcome".into()),
+        inline_images: vec![InlineImageData {
+            cid: "logo123".into(),
+            mime: "image/png".into(),
+            base64: tiny_png_b64.into(),
+            filename: Some("logo.png".into()),
+        }],
+    };
+
+    let encoded = payload.encode();
+    let doc = RichDocument::parse(&encoded);
+    assert_eq!(doc.inline_image_count, 1);
+    assert_eq!(doc.remote_image_count, 1);
+    assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Heading { text, .. } if text == "Hello & Welcome")));
+    assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Link { url, .. } if url == "https://example.com")));
+    assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Image { source: RichImageSource::Embedded(_), .. })));
+    assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Image { source: RichImageSource::Remote(_), .. })));
+}

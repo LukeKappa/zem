@@ -1,20 +1,34 @@
 use gpui::prelude::*;
 use gpui::*;
 
+use super::rich_body::{RichBlock, RichDocument, RichImageSource};
 use super::workspace::{
     Workspace, extract_email_address, sender_display_name, sender_initials,
 };
 use super::{h_flex, v_flex};
 
-/// FluxDown-styled elevated reading pane (`surface` layer) for viewing & acting on messages.
+/// FluxDown-styled elevated reading pane (`surface` layer) with native GPUI rich HTML,
+/// inline CID & remote image rendering, clickable links, and "Open in Browser" support.
 pub struct EmailViewer {
     workspace: Entity<Workspace>,
+    show_remote_images: bool,
+    show_raw_text: bool,
+    cached_uid: Option<String>,
+    cached_body_len: usize,
+    cached_doc: Option<RichDocument>,
 }
 
 impl EmailViewer {
     pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-        Self { workspace }
+        Self {
+            workspace,
+            show_remote_images: true,
+            show_raw_text: false,
+            cached_uid: None,
+            cached_body_len: 0,
+            cached_doc: None,
+        }
     }
 }
 
@@ -22,8 +36,8 @@ impl Render for EmailViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let theme = ws.theme.clone();
-        let envelope = ws.selected_envelope();
-        let body = ws.selected_body();
+        let envelope = ws.selected_envelope().cloned();
+        let raw_body = ws.selected_body().cloned();
         let is_loading = envelope
             .as_ref()
             .and_then(|e| ws.loading_body_uid.as_ref().map(|uid| uid == &e.id))
@@ -68,6 +82,14 @@ impl Render for EmailViewer {
                 )
                 .into_any_element();
         };
+
+        // Re-parse RichDocument only when the selected message or body changes
+        let body_len = raw_body.as_ref().map(|b| b.len()).unwrap_or(0);
+        if self.cached_uid.as_deref() != Some(env.id.as_str()) || self.cached_body_len != body_len {
+            self.cached_uid = Some(env.id.clone());
+            self.cached_body_len = body_len;
+            self.cached_doc = raw_body.as_deref().map(RichDocument::parse);
+        }
 
         let is_starred = ws.starred_uids.contains(&env.id);
         let subject: SharedString = if env.subject.trim().is_empty() {
@@ -119,92 +141,228 @@ impl Render for EmailViewer {
                 .child(label)
         };
 
-        // Render formatted message body with paragraph grouping & block cap for low RAM
-        const MAX_BODY_BLOCKS: usize = 300;
+        let remote_count = self
+            .cached_doc
+            .as_ref()
+            .map(|d| d.remote_image_count)
+            .unwrap_or(0);
+        let has_html = self
+            .cached_doc
+            .as_ref()
+            .and_then(|d| d.raw_html.as_ref())
+            .is_some();
+
         let mut body_view = v_flex().gap(px(10.)).w_full();
-        if is_loading && body.is_none() {
+        if is_loading && self.cached_doc.is_none() {
             body_view = body_view.child(
                 div()
                     .text_size(px(13.))
                     .text_color(theme.text_tertiary)
                     .child("Loading message body…"),
             );
-        } else if let Some(text) = body {
-            let mut blocks = 0usize;
-            let mut truncated = false;
-            let mut para_buf = String::new();
-            let mut quote_buf = String::new();
-
-            let flush_para = |buf: &mut String, view: Div, blocks: &mut usize| -> Div {
-                if buf.is_empty() {
-                    return view;
-                }
-                *blocks += 1;
-                let content: SharedString = std::mem::take(buf).into();
-                view.child(
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(theme.text_primary)
-                        .child(content),
-                )
-            };
-
-            let flush_quote = |buf: &mut String, view: Div, blocks: &mut usize| -> Div {
-                if buf.is_empty() {
-                    return view;
-                }
-                *blocks += 1;
-                let content: SharedString = std::mem::take(buf).into();
-                view.child(
-                    div()
-                        .pl(px(12.))
-                        .py(px(4.))
-                        .border_l_2()
-                        .border_color(theme.accent)
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
-                        .text_color(theme.text_tertiary)
-                        .child(content),
-                )
-            };
-
-            for line in text.lines() {
-                if blocks >= MAX_BODY_BLOCKS {
-                    truncated = true;
-                    break;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    body_view = flush_para(&mut para_buf, body_view, &mut blocks);
-                    body_view = flush_quote(&mut quote_buf, body_view, &mut blocks);
-                } else if line.trim_start().starts_with('>') {
-                    body_view = flush_para(&mut para_buf, body_view, &mut blocks);
-                    let q = line.trim_start().trim_start_matches('>').trim();
-                    if !quote_buf.is_empty() {
-                        quote_buf.push('\n');
-                    }
-                    quote_buf.push_str(q);
-                } else {
-                    body_view = flush_quote(&mut quote_buf, body_view, &mut blocks);
-                    if !para_buf.is_empty() {
-                        para_buf.push('\n');
-                    }
-                    para_buf.push_str(line);
-                }
-            }
-
-            if !truncated {
-                body_view = flush_para(&mut para_buf, body_view, &mut blocks);
-                body_view = flush_quote(&mut quote_buf, body_view, &mut blocks);
-            } else {
+        } else if let Some(doc) = self.cached_doc.as_ref() {
+            if self.show_raw_text {
                 body_view = body_view.child(
                     div()
-                        .pt(px(8.))
-                        .text_size(px(12.))
-                        .text_color(theme.text_tertiary)
-                        .child("… remaining content truncated to keep memory low."),
+                        .p(px(12.))
+                        .rounded(theme.radius_md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.hairline)
+                        .text_size(px(12.5))
+                        .line_height(px(19.))
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(doc.raw_text.clone())),
                 );
+            } else if doc.blocks.is_empty() {
+                body_view = body_view.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(theme.text_tertiary)
+                        .child("(empty message)"),
+                );
+            } else {
+                for (b_idx, block) in doc.blocks.iter().enumerate() {
+                    match block {
+                        RichBlock::Heading { level, text } => {
+                            let size = match level {
+                                1 => px(18.),
+                                2 => px(16.),
+                                3 => px(14.5),
+                                _ => px(13.5),
+                            };
+                            body_view = body_view.child(
+                                div()
+                                    .pt(px(4.))
+                                    .text_size(size)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(text.clone())),
+                            );
+                        }
+                        RichBlock::Paragraph { text } => {
+                            body_view = body_view.child(
+                                div()
+                                    .text_size(px(13.))
+                                    .line_height(px(20.))
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(text.clone())),
+                            );
+                        }
+                        RichBlock::Quote { text } => {
+                            body_view = body_view.child(
+                                div()
+                                    .pl(px(12.))
+                                    .py(px(4.))
+                                    .border_l_2()
+                                    .border_color(theme.accent)
+                                    .text_size(px(12.5))
+                                    .line_height(px(19.))
+                                    .text_color(theme.text_tertiary)
+                                    .child(SharedString::from(text.clone())),
+                            );
+                        }
+                        RichBlock::ListItem { text } => {
+                            body_view = body_view.child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .pl(px(8.))
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(theme.accent)
+                                            .child("•"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(13.))
+                                            .line_height(px(20.))
+                                            .text_color(theme.text_primary)
+                                            .child(SharedString::from(text.clone())),
+                                    ),
+                            );
+                        }
+                        RichBlock::CodeBlock { text } => {
+                            body_view = body_view.child(
+                                div()
+                                    .p(px(10.))
+                                    .rounded(theme.radius_md)
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.hairline)
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(theme.text_secondary)
+                                    .child(SharedString::from(text.clone())),
+                            );
+                        }
+                        RichBlock::Link { label, url } => {
+                            let target_url = url.clone();
+                            body_view = body_view.child(
+                                h_flex()
+                                    .id(SharedString::from(format!("rich-link-{b_idx}")))
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .rounded(theme.radius_sm)
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.hairline)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.nav_hover))
+                                    .on_click(move |_, _, _| {
+                                        let _ = open::that(&target_url);
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.accent)
+                                            .child("↗"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_x_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.))
+                                            .text_color(theme.accent)
+                                            .child(SharedString::from(label.clone())),
+                                    ),
+                            );
+                        }
+                        RichBlock::Image { source, alt } => match source {
+                            RichImageSource::Embedded(image) => {
+                                body_view = body_view.child(
+                                    div()
+                                        .py(px(4.))
+                                        .max_w(px(640.))
+                                        .rounded(theme.radius_md)
+                                        .overflow_hidden()
+                                        .child(
+                                            img(image.clone())
+                                                .max_w(px(640.))
+                                                .max_h(px(420.))
+                                                .object_fit(ObjectFit::Contain),
+                                        ),
+                                );
+                            }
+                            RichImageSource::Remote(url) => {
+                                if self.show_remote_images {
+                                    body_view = body_view.child(
+                                        div()
+                                            .py(px(4.))
+                                            .max_w(px(640.))
+                                            .rounded(theme.radius_md)
+                                            .overflow_hidden()
+                                            .child(
+                                                img(SharedUri::from(url.clone()))
+                                                    .max_w(px(640.))
+                                                    .max_h(px(420.))
+                                                    .object_fit(ObjectFit::Contain),
+                                            ),
+                                    );
+                                } else {
+                                    let alt_label: SharedString = if alt.trim().is_empty() {
+                                        "Blocked external image".into()
+                                    } else {
+                                        format!("Image: {alt}").into()
+                                    };
+                                    body_view = body_view.child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .rounded(theme.radius_sm)
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.hairline)
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_tertiary)
+                                            .child(alt_label),
+                                    );
+                                }
+                            }
+                        },
+                        RichBlock::Divider => {
+                            body_view = body_view.child(
+                                div().w_full().h(px(1.)).my(px(4.)).bg(theme.hairline),
+                            );
+                        }
+                    }
+                }
+
+                if doc.truncated {
+                    body_view = body_view.child(
+                        div()
+                            .pt(px(8.))
+                            .text_size(px(12.))
+                            .text_color(theme.text_tertiary)
+                            .child("… remaining content truncated (click \"Open in Browser\" for full HTML)."),
+                    );
+                }
             }
         } else {
             body_view = body_view.child(
@@ -215,13 +373,17 @@ impl Render for EmailViewer {
             );
         }
 
+        let raw_for_browser = raw_body.clone();
+        let show_remote = self.show_remote_images;
+        let show_raw = self.show_raw_text;
+
         v_flex()
             .id("email-viewer")
             .flex_1()
             .min_w_0()
             .h_full()
             .bg(theme.surface)
-            // Top action toolbar (40px height matching list pane header!)
+            // Top action toolbar (40px height matching list pane header)
             .child(
                 h_flex()
                     .w_full()
@@ -255,6 +417,50 @@ impl Render for EmailViewer {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
+                            .when(remote_count > 0, |this| {
+                                this.child(
+                                    action_btn(
+                                        "btn-toggle-images",
+                                        if show_remote {
+                                            "Hide Images"
+                                        } else {
+                                            "Load Images"
+                                        },
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_remote_images = !this.show_remote_images;
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .when(has_html, |this| {
+                                this.child(
+                                    action_btn(
+                                        "btn-toggle-raw",
+                                        if show_raw { "Rich View" } else { "Plain Text" },
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_raw_text = !this.show_raw_text;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    action_btn("btn-open-browser", "Browser ↗", false).on_click(
+                                        move |_, _, _| {
+                                            if let Some(ref raw) = raw_for_browser {
+                                                let html = RichDocument::build_browser_html(raw);
+                                                let path = std::env::temp_dir()
+                                                    .join("zem_preview_email.html");
+                                                if std::fs::write(&path, html).is_ok() {
+                                                    let _ = open::that(path);
+                                                }
+                                            }
+                                        },
+                                    ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("btn-viewer-star")

@@ -640,11 +640,7 @@ async fn handle_get_message<T: BackendContext>(
         Ok(messages) => {
             let body = messages
                 .first()
-                .and_then(|msg| {
-                    msg.parsed()
-                        .ok()
-                        .and_then(|p: &_| p.body_text(0).map(|t| t.into_owned()))
-                })
+                .and_then(|msg| msg.parsed().ok().map(extract_rich_body))
                 .unwrap_or_else(|| "(could not parse message body)".into());
 
             if let Some(c) = cache {
@@ -660,6 +656,65 @@ async fn handle_get_message<T: BackendContext>(
         Err(e) => {
             let _ = tx.send(BackendEvent::Error(e.to_string()));
         }
+    }
+}
+
+fn extract_rich_body(parsed: &mail_parser::Message<'_>) -> String {
+    use base64::Engine as _;
+    use mail_parser::MimeHeaders as _;
+
+    use crate::ui::rich_body::{
+        InlineImageData, MAX_INLINE_IMAGES, MAX_INLINE_IMAGE_BYTES, RichEmailPayload,
+        mime_to_image_format, normalize_cid,
+    };
+
+    let text = parsed.body_text(0).map(|t| t.into_owned());
+    let html = parsed.body_html(0).map(|h| h.into_owned());
+
+    let mut inline_images = Vec::new();
+    for part in parsed.attachments() {
+        if inline_images.len() >= MAX_INLINE_IMAGES {
+            break;
+        }
+        let Some(ct) = part.content_type() else {
+            continue;
+        };
+        let mime = match ct.subtype() {
+            Some(sub) => format!("{}/{}", ct.ctype(), sub).to_ascii_lowercase(),
+            None => continue,
+        };
+        if mime_to_image_format(&mime).is_none() {
+            continue;
+        }
+        let raw_bytes = part.contents();
+        if raw_bytes.is_empty() || raw_bytes.len() > MAX_INLINE_IMAGE_BYTES {
+            continue;
+        }
+        let cid = part
+            .content_id()
+            .map(normalize_cid)
+            .filter(|s| !s.is_empty())
+            .or_else(|| part.attachment_name().map(|n| n.to_lowercase()))
+            .unwrap_or_else(|| format!("att-{}", inline_images.len()));
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+        inline_images.push(InlineImageData {
+            cid,
+            mime,
+            base64: b64,
+            filename: part.attachment_name().map(|s| s.to_string()),
+        });
+    }
+
+    if html.is_some() || !inline_images.is_empty() {
+        RichEmailPayload {
+            html,
+            text,
+            inline_images,
+        }
+        .encode()
+    } else {
+        text.unwrap_or_else(|| "(empty message)".into())
     }
 }
 

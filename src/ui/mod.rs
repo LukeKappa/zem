@@ -3,6 +3,7 @@ pub mod command_palette;
 pub mod compose;
 pub mod email_list;
 pub mod email_viewer;
+pub mod rich_body;
 pub mod settings;
 pub mod sidebar;
 pub mod status_bar;
