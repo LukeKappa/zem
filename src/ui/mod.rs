@@ -301,9 +301,87 @@ impl Render for ZemApp {
     }
 }
 
+/// Lightweight `reqwest`-backed GPUI `HttpClient` so `gpui::img(url)` can fetch
+/// remote `https://` images in HTML emails.
+struct ZemHttpClient {
+    client: reqwest::Client,
+    runtime: tokio::runtime::Runtime,
+    user_agent: gpui::http_client::http::HeaderValue,
+}
+
+impl ZemHttpClient {
+    fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("http client tokio runtime");
+        let user_agent = gpui::http_client::http::HeaderValue::from_static("Zem/0.1");
+        Self {
+            client,
+            runtime,
+            user_agent,
+        }
+    }
+}
+
+impl gpui::http_client::HttpClient for ZemHttpClient {
+    fn send(
+        &self,
+        req: gpui::http_client::Request<gpui::http_client::AsyncBody>,
+    ) -> futures::future::BoxFuture<
+        'static,
+        anyhow::Result<gpui::http_client::Response<gpui::http_client::AsyncBody>>,
+    > {
+        let client = self.client.clone();
+        let handle = self.runtime.handle().clone();
+        Box::pin(async move {
+            let url = req.uri().to_string();
+            let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
+                .unwrap_or(reqwest::Method::GET);
+
+            let (status, headers, bytes) = handle
+                .spawn(async move {
+                    let resp = client.request(method, &url).send().await?;
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    let bytes = resp.bytes().await?;
+                    Ok::<_, reqwest::Error>((status, headers, bytes))
+                })
+                .await??;
+
+            let mut builder = gpui::http_client::Response::builder().status(status.as_u16());
+            for (k, v) in headers.iter() {
+                builder = builder.header(k.as_str(), v.as_bytes());
+            }
+            let body = gpui::http_client::AsyncBody::from(bytes.to_vec());
+            Ok(builder.body(body)?)
+        })
+    }
+
+    fn user_agent(&self) -> Option<&gpui::http_client::http::HeaderValue> {
+        Some(&self.user_agent)
+    }
+
+    fn proxy(&self) -> Option<&gpui::http_client::Url> {
+        None
+    }
+
+    fn type_name(&self) -> &'static str {
+        "ZemHttpClient"
+    }
+}
+
 /// Launch the GPUI desktop window for Zem.
 pub fn run_app(config: Config, service: BackendService) {
-    Application::new().run(move |cx: &mut App| {
+    let http_client = std::sync::Arc::new(ZemHttpClient::new());
+    Application::new()
+        .with_http_client(http_client)
+        .run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

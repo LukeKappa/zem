@@ -142,4 +142,21 @@ fn rich_email_html_and_cid_parsing() {
     assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Link { url, .. } if url == "https://example.com")));
     assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Image { source: RichImageSource::Embedded(_), .. })));
     assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Image { source: RichImageSource::Remote(_), .. })));
+
+    // Regression: <style> with CSS comments/selectors must not leak and <a> label must not duplicate
+    let google_html = RichEmailPayload {
+        html: Some(
+            "<html><head><style type=\"text/css\"><!-- .awl a { color: #fff; } td > table { padding: 0; } --></style></head><body><style>.abml a { color: #000; }</style><p>A new sign-in</p><a href=\"https://myaccount.google.com\">Check activity</a></body></html>".into(),
+        ),
+        text: None,
+        inline_images: vec![],
+    };
+    let google_doc = RichDocument::parse(&google_html.encode());
+    assert!(!google_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text } if text.contains(".awl") || text.contains(".abml"))));
+    let check_activity_paras = google_doc
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, RichBlock::Paragraph { text } if text == "Check activity"))
+        .count();
+    assert_eq!(check_activity_paras, 0);
 }

@@ -385,20 +385,18 @@ fn parse_html_to_document(
 
             if !is_closing {
                 match tag_name.as_str() {
-                    "style" => {
-                        in_skip_tag = Some("style");
-                        continue;
-                    }
-                    "script" => {
-                        in_skip_tag = Some("script");
-                        continue;
-                    }
-                    "head" => {
-                        in_skip_tag = Some("head");
-                        continue;
-                    }
-                    "title" => {
-                        in_skip_tag = Some("title");
+                    "style" | "script" | "head" | "title" => {
+                        let closing = format!("</{tag_name}");
+                        if let Some(end_rel) = find_ascii_case_insensitive(&html[i..], &closing) {
+                            let after_close = i + end_rel + closing.len();
+                            if let Some(gt_rel) = html[after_close..].find('>') {
+                                i = after_close + gt_rel + 1;
+                            } else {
+                                i = bytes.len();
+                            }
+                        } else {
+                            i = bytes.len();
+                        }
                         continue;
                     }
                     "br" => {
@@ -591,13 +589,6 @@ fn parse_html_to_document(
                         if let Some(url) = active_link_url.take() {
                             let label = collapse_whitespace(&link_label_buf);
                             link_label_buf.clear();
-                            if !label.is_empty() && label != url {
-                                if !text_buf.is_empty() && !text_buf.ends_with(' ') {
-                                    text_buf.push(' ');
-                                }
-                                text_buf.push_str(&label);
-                            }
-                            // Only emit standalone clickable link pill if it's a meaningful CTA/URL
                             if !url.is_empty() {
                                 flush_text(
                                     &mut text_buf,
@@ -649,6 +640,15 @@ fn parse_html_to_document(
         inline_image_count,
         truncated,
     }
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn is_tracking_pixel(tag_body: &str, src: &str) -> bool {
