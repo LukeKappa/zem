@@ -303,7 +303,7 @@ pub fn run_app(config: Config, service: BackendService) {
             titlebar: Some(TitlebarOptions {
                 title: Some("Zem".into()),
                 appears_transparent: true,
-                ..Default::default()
+                traffic_light_position: Some(point(px(12.), px(12.))),
             }),
             ..Default::default()
         };
