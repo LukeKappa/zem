@@ -4,15 +4,36 @@ use gpui::*;
 use super::workspace::{ActiveRoute, MailFilter, Workspace, sender_display_name};
 use super::{h_flex, v_flex};
 
-/// FluxDown-styled email list pane sitting on the base `background` layer.
+/// Fixed row height used by GPUI's `uniform_list` for O(1) viewport virtualization.
+const EMAIL_ROW_HEIGHT: Pixels = px(58.);
+
+/// FluxDown-styled virtualized email list pane sitting on the base `background` layer.
+///
+/// Uses `gpui::uniform_list` so only the ~12–18 rows currently visible inside the viewport
+/// are laid out and painted per frame, keeping RAM flat even on 50,000+ message mailboxes.
 pub struct EmailList {
     workspace: Entity<Workspace>,
+    scroll_handle: UniformListScrollHandle,
+    last_folder: String,
 }
 
 impl EmailList {
     pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-        Self { workspace }
+        let last_folder = workspace.read(cx).selected_folder.clone();
+        cx.observe(&workspace, |this, ws, cx| {
+            let folder = ws.read(cx).selected_folder.clone();
+            if this.last_folder != folder {
+                this.last_folder = folder;
+                this.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            cx.notify();
+        })
+        .detach();
+        Self {
+            workspace,
+            scroll_handle: UniformListScrollHandle::new(),
+            last_folder,
+        }
     }
 }
 
@@ -20,9 +41,10 @@ impl Render for EmailList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let theme = ws.theme.clone();
-        let envelopes = ws.visible_envelopes();
-        let selected_uid = ws.selected_email_uid.clone();
-        let starred = ws.starred_uids.clone();
+        let visible_count = ws.visible_count();
+        let show_load_more =
+            ws.active_route == ActiveRoute::Mail && ws.has_more_pages && !ws.is_demo_mode;
+        let total_rows = visible_count + usize::from(show_load_more);
         let folder_title: SharedString = if ws.active_route == ActiveRoute::Starred {
             "Starred".into()
         } else if ws.selected_folder.eq_ignore_ascii_case("INBOX") {
@@ -36,196 +58,265 @@ impl Render for EmailList {
             MailFilter::Starred => Some("Starred"),
         };
         let search_active = !ws.search_query.trim().is_empty();
-        let count = envelopes.len();
-
-        let mut rows = v_flex().id("email-list-scroll").flex_1().overflow_y_scroll();
-
-        if envelopes.is_empty() {
-            rows = rows.child(
-                v_flex()
-                    .flex_1()
-                    .py(px(48.))
-                    .px(px(24.))
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .text_color(theme.text_tertiary)
-                            .child("✉"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_secondary)
-                            .child(if search_active {
-                                "No matching messages"
-                            } else {
-                                "No messages in this folder"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.text_tertiary)
-                            .child(if search_active {
-                                "Try a different search query or clear filters."
-                            } else {
-                                "Press Ctrl+R or click Sync to refresh."
-                            }),
-                    ),
-            );
+        let count_label: SharedString = if show_load_more {
+            format!("{visible_count}+").into()
         } else {
-            for (idx, env) in envelopes.into_iter().enumerate() {
-                let is_selected = selected_uid.as_deref() == Some(env.id.as_str());
-                let is_unread = !env.is_read;
-                let is_starred = starred.contains(&env.id);
+            format!("{visible_count}").into()
+        };
 
-                let sender: SharedString = sender_display_name(&env.from).into();
-                let subject: SharedString = if env.subject.trim().is_empty() {
-                    "(No Subject)".into()
-                } else {
-                    env.subject.clone().into()
-                };
-                let date: SharedString = env.date.clone().into();
-                let uid_select = env.id.clone();
-                let uid_star = env.id.clone();
-                let ws_select = self.workspace.clone();
-                let ws_star = self.workspace.clone();
+        let list_body: AnyElement = if total_rows == 0 {
+            v_flex()
+                .flex_1()
+                .py(px(48.))
+                .px(px(24.))
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .text_color(theme.text_tertiary)
+                        .child("✉"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(if search_active {
+                            "No matching messages"
+                        } else {
+                            "No messages in this folder"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_tertiary)
+                        .child(if search_active {
+                            "Try a different search query or clear filters."
+                        } else {
+                            "Press Ctrl+R or click Sync to refresh."
+                        }),
+                )
+                .into_any_element()
+        } else {
+            let ws_for_list = self.workspace.clone();
+            let list_theme = theme.clone();
 
-                let mut row = h_flex()
-                    .id(SharedString::from(format!("email-row-{idx}")))
-                    .relative()
-                    .w_full()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .gap(px(10.))
-                    .items_start()
-                    .cursor_pointer()
-                    .border_b_1()
-                    .border_color(theme.hairline)
-                    .when(is_selected, |s| s.bg(theme.nav_selected))
-                    .when(!is_selected, |s| s.hover(|h| h.bg(theme.row_hover)))
-                    .on_click(move |_, _, cx| {
-                        ws_select.update(cx, |w, cx| w.select_email(uid_select.clone(), cx));
-                    });
+            uniform_list(
+                "email-list-virtual",
+                total_rows,
+                move |range, _window, cx| {
+                    let should_load_more = {
+                        let ws_ref = ws_for_list.read(cx);
+                        let visible_len = ws_ref.visible_count();
+                        let has_more = ws_ref.active_route == ActiveRoute::Mail
+                            && ws_ref.has_more_pages
+                            && !ws_ref.is_demo_mode;
+                        has_more && !ws_ref.loading_more && range.end + 15 >= visible_len
+                    };
 
-                // FluxDown crisp 2px left selection accent bar
-                if is_selected {
-                    row = row.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(6.))
-                            .bottom(px(6.))
-                            .w(px(2.5))
-                            .rounded_r(theme.radius_sm)
-                            .bg(theme.accent),
-                    );
-                }
+                    if should_load_more {
+                        let ws_more = ws_for_list.clone();
+                        cx.defer(move |cx| {
+                            ws_more.update(cx, |w, cx| w.request_next_page(cx));
+                        });
+                    }
 
-                row = row
-                    // Unread dot + star toggle column
-                    .child(
-                        v_flex()
-                            .pt(px(3.))
-                            .gap(px(6.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(if is_unread {
-                                        theme.accent
-                                    } else {
-                                        transparent_black()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("email-star-{idx}")))
-                                    .text_size(px(11.5))
-                                    .text_color(if is_starred {
-                                        theme.warning
-                                    } else {
-                                        theme.text_tertiary
-                                    })
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        ws_star.update(cx, |w, cx| w.toggle_star(&uid_star, cx));
-                                    })
-                                    .child(if is_starred { "★" } else { "☆" }),
-                            ),
-                    )
-                    // Main text column
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(3.))
-                            .child(
+                    let ws_ref = ws_for_list.read(cx);
+                    let visible_len = ws_ref.visible_count();
+                    let loading_more = ws_ref.loading_more;
+                    let selected_uid = ws_ref.selected_email_uid.as_deref();
+
+                    let mut items = Vec::with_capacity(range.len());
+                    for ix in range {
+                        // Footer row for loading older pages
+                        if ix >= visible_len {
+                            let ws_click = ws_for_list.clone();
+                            items.push(
                                 h_flex()
+                                    .id("email-load-more-row")
                                     .w_full()
+                                    .h(EMAIL_ROW_HEIGHT)
+                                    .px(px(14.))
                                     .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(list_theme.accent)
+                                    .hover(|s| s.bg(list_theme.row_hover))
+                                    .on_click(move |_, _, cx| {
+                                        ws_click.update(cx, |w, cx| w.request_next_page(cx));
+                                    })
+                                    .child(if loading_more {
+                                        "Loading older messages…"
+                                    } else {
+                                        "Load older messages"
+                                    })
+                                    .into_any_element(),
+                            );
+                            continue;
+                        }
+
+                        let Some(env) = ws_ref.visible_envelope_at(ix) else {
+                            continue;
+                        };
+
+                        let is_selected = selected_uid == Some(env.id.as_str());
+                        let is_unread = !env.is_read;
+                        let is_starred = ws_ref.starred_uids.contains(&env.id);
+
+                        let sender: SharedString = sender_display_name(&env.from).into();
+                        let subject: SharedString = if env.subject.trim().is_empty() {
+                            "(No Subject)".into()
+                        } else {
+                            env.subject.clone().into()
+                        };
+                        let date: SharedString = env.date.clone().into();
+                        let uid_select = env.id.clone();
+                        let uid_star = env.id.clone();
+                        let ws_select = ws_for_list.clone();
+                        let ws_star = ws_for_list.clone();
+
+                        let mut row = h_flex()
+                            .id(ix)
+                            .relative()
+                            .w_full()
+                            .h(EMAIL_ROW_HEIGHT)
+                            .px(px(14.))
+                            .py(px(9.))
+                            .gap(px(10.))
+                            .items_start()
+                            .cursor_pointer()
+                            .border_b_1()
+                            .border_color(list_theme.hairline)
+                            .when(is_selected, |s| s.bg(list_theme.nav_selected))
+                            .when(!is_selected, |s| s.hover(|h| h.bg(list_theme.row_hover)))
+                            .on_click(move |_, _, cx| {
+                                ws_select.update(cx, |w, cx| w.select_email(uid_select.clone(), cx));
+                            });
+
+                        if is_selected {
+                            row = row.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(6.))
+                                    .bottom(px(6.))
+                                    .w(px(2.5))
+                                    .rounded_r(list_theme.radius_sm)
+                                    .bg(list_theme.accent),
+                            );
+                        }
+
+                        row = row
+                            .child(
+                                v_flex()
+                                    .pt(px(3.))
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .flex_shrink_0()
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_x_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(px(13.))
-                                            .font_weight(if is_unread {
-                                                FontWeight::SEMIBOLD
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(if is_unread {
+                                                list_theme.accent
                                             } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(theme.text_primary)
-                                            .child(sender),
+                                                transparent_black()
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
-                                            .text_color(if is_unread {
-                                                theme.accent
+                                            .id(("email-star", ix))
+                                            .text_size(px(11.5))
+                                            .text_color(if is_starred {
+                                                list_theme.warning
                                             } else {
-                                                theme.text_tertiary
+                                                list_theme.text_tertiary
                                             })
-                                            .child(date),
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                ws_star.update(cx, |w, cx| {
+                                                    w.toggle_star(&uid_star, cx);
+                                                });
+                                            })
+                                            .child(if is_starred { "★" } else { "☆" }),
                                     ),
                             )
                             .child(
-                                div()
-                                    .w_full()
-                                    .overflow_x_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(12.5))
-                                    .font_weight(if is_unread {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_unread {
-                                        theme.text_primary
-                                    } else {
-                                        theme.text_secondary
-                                    })
-                                    .child(subject),
-                            ),
-                    );
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_x_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(13.))
+                                                    .font_weight(if is_unread {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(list_theme.text_primary)
+                                                    .child(sender),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.))
+                                                    .text_color(if is_unread {
+                                                        list_theme.accent
+                                                    } else {
+                                                        list_theme.text_tertiary
+                                                    })
+                                                    .child(date),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .overflow_x_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_unread {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_unread {
+                                                list_theme.text_primary
+                                            } else {
+                                                list_theme.text_secondary
+                                            })
+                                            .child(subject),
+                                    ),
+                            );
 
-                rows = rows.child(row);
-            }
-        }
+                        items.push(row.into_any_element());
+                    }
+                    items
+                },
+            )
+            .track_scroll(self.scroll_handle.clone())
+            .flex_1()
+            .size_full()
+            .into_any_element()
+        };
 
         v_flex()
             .id("email-list-pane")
@@ -274,9 +365,9 @@ impl Render for EmailList {
                         div()
                             .text_size(px(11.))
                             .text_color(theme.text_tertiary)
-                            .child(SharedString::from(format!("{count}"))),
+                            .child(count_label),
                     ),
             )
-            .child(rows)
+            .child(list_body)
     }
 }

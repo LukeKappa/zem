@@ -36,6 +36,7 @@ pub enum BackendCommand {
     Reconnect,
     ListFolders,
     ListEnvelopes { folder: String },
+    LoadMoreEnvelopes { folder: String, page: usize },
     GetMessage { folder: String, uid: String },
     SendEmail {
         from: String,
@@ -54,6 +55,12 @@ pub enum BackendEvent {
     ConnectionReady,
     FoldersLoaded(Vec<String>),
     EnvelopesLoaded { folder: String, envelopes: Vec<EnvelopeSummary> },
+    EnvelopesPageLoaded {
+        folder: String,
+        page: usize,
+        envelopes: Vec<EnvelopeSummary>,
+        has_more: bool,
+    },
     MessageLoaded { folder: String, uid: String, body: String },
     EmailSent,
     DraftQueued,

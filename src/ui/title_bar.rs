@@ -255,8 +255,7 @@ impl Render for TitleBar {
                                         })
                                         .on_click(move |_, _, cx| {
                                             ws_clear.update(cx, |w, cx| {
-                                                w.search_query.clear();
-                                                cx.notify();
+                                                w.clear_search(cx);
                                             });
                                         })
                                         .child("✕"),

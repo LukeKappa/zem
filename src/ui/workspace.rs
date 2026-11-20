@@ -1,12 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use gpui::Context;
 
 use crate::auth::{AuthEvent, AuthService};
+use crate::backend::worker::ENVELOPE_PAGE_SIZE;
 use crate::backend::{BackendCommand, BackendEvent, BackendService, EnvelopeSummary};
 use crate::config::Config;
 
 use super::theme::{Theme, ThemePreset};
+
+/// Maximum number of full message bodies kept in RAM simultaneously (older ones remain in SQLite).
+const MAX_CACHED_BODIES: usize = 16;
+/// Maximum displayable raw body size kept in RAM per message (256 KiB).
+const MAX_BODY_BYTES: usize = 256 * 1024;
 
 /// Top-level route in the FluxDown-style 48px Activity Rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +52,12 @@ pub struct ComposeState {
 }
 
 /// Central application workspace state shared by all GPUI views.
+///
+/// Memory efficiency invariants:
+/// - Only the currently active folder's loaded pages live in RAM (`active_envelopes`);
+///   other folders are persisted in SQLite and loaded on demand.
+/// - `visible_indices` caches the filtered index slice so rendering never clones envelopes.
+/// - Message bodies use a strict LRU cap (`MAX_CACHED_BODIES`) and size cap (`MAX_BODY_BYTES`).
 pub struct Workspace {
     pub config: Config,
     pub cmd_tx: flume::Sender<BackendCommand>,
@@ -63,14 +75,31 @@ pub struct Workspace {
     pub last_error: Option<String>,
     pub auth_status: Option<String>,
 
-    // Mail data
+    // Mail data (memory-bounded)
     pub folders: Vec<String>,
     pub selected_folder: String,
-    pub envelopes_by_folder: HashMap<String, Vec<EnvelopeSummary>>,
-    pub bodies: HashMap<(String, String), String>,
+    /// Envelopes loaded for `selected_folder` only (paginated).
+    pub active_envelopes: Vec<EnvelopeSummary>,
+    /// Fast UID lookup for deduplicating paginated fetches.
+    active_uid_set: HashSet<String>,
+    /// Pre-computed filtered indices into `active_envelopes` (or `starred_list` when on Starred route).
+    pub visible_indices: Vec<usize>,
+    /// Lightweight per-folder unread counts for sidebar badges.
+    pub unread_counts: HashMap<String, usize>,
+    /// Pagination state for `selected_folder`.
+    pub next_page: usize,
+    pub has_more_pages: bool,
+    pub loading_more: bool,
+
+    /// LRU-bounded in-memory cache of message bodies.
+    bodies: HashMap<(String, String), String>,
+    body_lru: VecDeque<(String, String)>,
     pub loading_body_uid: Option<String>,
     pub selected_email_uid: Option<String>,
+
+    /// Starred message UIDs and lightweight copies so Starred view works across folders.
     pub starred_uids: HashSet<String>,
+    pub starred_envelopes: Vec<EnvelopeSummary>,
 
     // Search & filtering
     pub search_query: String,
@@ -109,11 +138,21 @@ impl Workspace {
                 "Trash".into(),
             ],
             selected_folder: "INBOX".into(),
-            envelopes_by_folder: HashMap::new(),
-            bodies: HashMap::new(),
+            active_envelopes: Vec::new(),
+            active_uid_set: HashSet::new(),
+            visible_indices: Vec::new(),
+            unread_counts: HashMap::new(),
+            next_page: 1,
+            has_more_pages: false,
+            loading_more: false,
+
+            bodies: HashMap::with_capacity(MAX_CACHED_BODIES),
+            body_lru: VecDeque::with_capacity(MAX_CACHED_BODIES),
             loading_body_uid: None,
             selected_email_uid: None,
+
             starred_uids: HashSet::new(),
+            starred_envelopes: Vec::new(),
 
             search_query: String::new(),
             filter: MailFilter::All,
@@ -194,30 +233,162 @@ impl Workspace {
 
         self.starred_uids.insert("demo-1".into());
         self.starred_uids.insert("demo-4".into());
+        self.starred_envelopes.push(inbox[0].clone());
+        self.starred_envelopes.push(inbox[3].clone());
 
-        self.bodies.insert(
-            ("INBOX".into(), "demo-1".into()),
-            "Hey Luke,\n\nThe new FluxDown-inspired shell looks super crisp. The 48px activity rail, recessed chrome surfaces, and hairline borders make the inbox feel genuinely native and calm.\n\n> Could we also support switching between Graphite, Default Dark, and Default Light right from the rail or settings?\n\nYes! Having live theme presets with the same three-layer surface hierarchy works great.\n\nLet me know once you've wired up your IMAP credentials in ~/.config/zem/config.toml — real mail will replace these preview messages automatically.\n\nBest,\nAlice".into(),
+        self.cache_body(
+            "INBOX".into(),
+            "demo-1".into(),
+            "Hey Luke,\n\nThe new FluxDown-inspired shell looks super crisp. The 48px activity rail, recessed chrome surfaces, and hairline borders make the inbox feel genuinely native and calm.\n\n> Could we also support switching between Graphite, Default Dark, and Default Light right from the rail or settings?\n\nYes! Having live theme presets with the same three-layer surface hierarchy works great.\n\nLet me know once you've wired up your IMAP credentials in Settings — real mail will replace these preview messages automatically.\n\nBest,\nAlice".into(),
         );
-        self.bodies.insert(
-            ("INBOX".into(), "demo-2".into()),
-            "lukekappa opened pull request #42 in LukeKappa/zem:\n\nSummary:\n- Added persistent IMAP IDLE listener on the active mailbox\n- Automatically refreshes envelopes when new mail arrives\n- Persists offline archive/delete/send actions in SQLite queue\n\nAll 14 cache & worker tests passed.".into(),
+        self.cache_body(
+            "INBOX".into(),
+            "demo-2".into(),
+            "lukekappa opened pull request #42 in LukeKappa/zem:\n\nSummary:\n- Added persistent IMAP IDLE listener on the active mailbox\n- Automatically refreshes envelopes when new mail arrives\n- Persists offline archive/delete/send actions in SQLite queue\n\nAll cache & worker tests passed.".into(),
         );
-        self.bodies.insert(
-            ("INBOX".into(), "demo-3".into()),
-            "Hi,\n\nI ran the cache-first envelope query benchmarks on 25,000 messages in WAL mode.\n\nMedian folder switch latency is 1.4ms, well inside a single 120Hz GPUI frame budget.\n\nCheers,\nMarcus".into(),
+        self.cache_body(
+            "INBOX".into(),
+            "demo-3".into(),
+            "Hi,\n\nI ran the virtualized uniform_list + paginated IMAP benchmarks on 25,000 messages in WAL mode.\n\nMemory stays flat even on huge All Mail folders, well inside a single 120Hz GPUI frame budget.\n\nCheers,\nMarcus".into(),
         );
-        self.bodies.insert(
-            ("INBOX".into(), "demo-4".into()),
-            "Welcome to This Week in Rust!\n\nFeatured this week:\n- Building GPU-accelerated native desktop apps with GPUI\n- Async IMAP/SMTP architectures with Tokio and SQLite WAL\n- Zero-allocation UI state updates\n\nHappy hacking!".into(),
+        self.cache_body(
+            "INBOX".into(),
+            "demo-4".into(),
+            "Welcome to This Week in Rust!\n\nFeatured this week:\n- Building GPU-accelerated native desktop apps with GPUI\n- Async IMAP/SMTP architectures with Tokio and SQLite WAL\n- Virtualized O(1) list rendering\n\nHappy hacking!".into(),
         );
-        self.bodies.insert(
-            ("INBOX".into(), "demo-5".into()),
+        self.cache_body(
+            "INBOX".into(),
+            "demo-5".into(),
             "Receipt from Cloud Infra Inc.\n\nAmount paid: $12.00\nDate: Nov 17, 2026\nPayment method: Visa ending in 4242\n\nThank you for your business.".into(),
         );
 
         self.selected_email_uid = Some("demo-1".into());
-        self.envelopes_by_folder.insert("INBOX".into(), inbox);
+        self.set_active_envelopes("INBOX", inbox, false);
+    }
+
+    fn cache_body(&mut self, folder: String, uid: String, mut body: String) {
+        if body.len() > MAX_BODY_BYTES {
+            let mut cutoff = MAX_BODY_BYTES;
+            while cutoff > 0 && !body.is_char_boundary(cutoff) {
+                cutoff -= 1;
+            }
+            body.truncate(cutoff);
+            body.push_str("\n\n[Message truncated at 256 KB to keep memory usage low]");
+        }
+
+        let key = (folder, uid);
+        if self.bodies.contains_key(&key) {
+            self.body_lru.retain(|k| k != &key);
+        } else if self.bodies.len() >= MAX_CACHED_BODIES {
+            if let Some(evicted) = self.body_lru.pop_front() {
+                self.bodies.remove(&evicted);
+            }
+        }
+        self.body_lru.push_back(key.clone());
+        self.bodies.insert(key, body);
+    }
+
+    fn clear_active_envelopes(&mut self) {
+        self.active_envelopes.clear();
+        self.active_envelopes.shrink_to_fit();
+        self.active_uid_set.clear();
+        self.active_uid_set.shrink_to_fit();
+        self.visible_indices.clear();
+        self.visible_indices.shrink_to_fit();
+        self.next_page = 1;
+        self.has_more_pages = false;
+        self.loading_more = false;
+    }
+
+    fn set_active_envelopes(
+        &mut self,
+        folder: &str,
+        envelopes: Vec<EnvelopeSummary>,
+        has_more: bool,
+    ) {
+        let unread = envelopes.iter().filter(|e| !e.is_read).count();
+        self.unread_counts.insert(folder.to_string(), unread);
+
+        self.active_uid_set.clear();
+        self.active_uid_set.reserve(envelopes.len());
+        for env in &envelopes {
+            self.active_uid_set.insert(env.id.clone());
+        }
+        self.active_envelopes = envelopes;
+        self.next_page = 1;
+        self.has_more_pages = has_more;
+        self.loading_more = false;
+        self.rebuild_visible_indices();
+    }
+
+    fn append_active_envelopes(&mut self, folder: &str, envelopes: Vec<EnvelopeSummary>, has_more: bool) {
+        for env in envelopes {
+            if self.active_uid_set.insert(env.id.clone()) {
+                self.active_envelopes.push(env);
+            }
+        }
+        let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
+        self.unread_counts.insert(folder.to_string(), unread);
+        self.has_more_pages = has_more;
+        self.loading_more = false;
+        self.rebuild_visible_indices();
+    }
+
+    /// Recompute `visible_indices` ONLY when data, route, filter, or search query change.
+    pub fn rebuild_visible_indices(&mut self) {
+        let source: &[EnvelopeSummary] = if self.active_route == ActiveRoute::Starred {
+            &self.starred_envelopes
+        } else {
+            &self.active_envelopes
+        };
+        let query = self.search_query.trim().to_lowercase();
+        let filter = self.filter;
+        let starred_uids = &self.starred_uids;
+
+        self.visible_indices.clear();
+        self.visible_indices.reserve(source.len().min(256));
+
+        for (idx, env) in source.iter().enumerate() {
+            let filter_ok = match filter {
+                MailFilter::All => true,
+                MailFilter::Unread => !env.is_read,
+                MailFilter::Starred => starred_uids.contains(&env.id),
+            };
+            if !filter_ok {
+                continue;
+            }
+            if !query.is_empty() {
+                let matched = env.subject.to_lowercase().contains(&query)
+                    || env.from.to_lowercase().contains(&query)
+                    || env.to.to_lowercase().contains(&query);
+                if !matched {
+                    continue;
+                }
+            }
+            self.visible_indices.push(idx);
+        }
+    }
+
+    /// Borrow the underlying slice for the current route without cloning.
+    #[inline]
+    pub fn current_envelope_slice(&self) -> &[EnvelopeSummary] {
+        if self.active_route == ActiveRoute::Starred {
+            &self.starred_envelopes
+        } else {
+            &self.active_envelopes
+        }
+    }
+
+    /// Borrow the envelope at visible row `visible_ix` in O(1) without cloning.
+    #[inline]
+    pub fn visible_envelope_at(&self, visible_ix: usize) -> Option<&EnvelopeSummary> {
+        let idx = *self.visible_indices.get(visible_ix)?;
+        self.current_envelope_slice().get(idx)
+    }
+
+    #[inline]
+    pub fn visible_count(&self) -> usize {
+        self.visible_indices.len()
     }
 
     // ── Backend event handling ────────────────────────────────────
@@ -228,16 +399,16 @@ impl Workspace {
                 self.connected = true;
                 self.last_error = None;
                 self.status_message = "Connected".into();
-                let _ = self.cmd_tx.send(BackendCommand::ListFolders);
-                let _ = self.cmd_tx.send(BackendCommand::ListEnvelopes {
-                    folder: self.selected_folder.clone(),
-                });
+                // Worker already emits FoldersLoaded after ConnectionReady; avoid duplicate fetches.
             }
             BackendEvent::FoldersLoaded(folders) => {
                 if !folders.is_empty() {
                     if self.is_demo_mode {
-                        self.envelopes_by_folder.clear();
+                        self.clear_active_envelopes();
                         self.bodies.clear();
+                        self.body_lru.clear();
+                        self.starred_uids.clear();
+                        self.starred_envelopes.clear();
                         self.selected_email_uid = None;
                         self.is_demo_mode = false;
                     }
@@ -257,18 +428,49 @@ impl Workspace {
             }
             BackendEvent::EnvelopesLoaded { folder, envelopes } => {
                 if self.is_demo_mode {
-                    self.envelopes_by_folder.clear();
+                    self.clear_active_envelopes();
                     self.bodies.clear();
+                    self.body_lru.clear();
+                    self.starred_uids.clear();
+                    self.starred_envelopes.clear();
                     self.selected_email_uid = None;
                     self.is_demo_mode = false;
                 }
-                self.envelopes_by_folder.insert(folder.clone(), envelopes);
-                if folder == self.selected_folder && self.selected_email_uid.is_none() {
-                    if let Some(first) = self
-                        .envelopes_by_folder
-                        .get(&folder)
-                        .and_then(|v| v.first())
-                    {
+                if folder != self.selected_folder {
+                    // Discard stale responses from a previously selected folder to save RAM
+                    let unread = envelopes.iter().filter(|e| !e.is_read).count();
+                    self.unread_counts.insert(folder, unread);
+                    cx.notify();
+                    return;
+                }
+
+                let has_more = envelopes.len() >= ENVELOPE_PAGE_SIZE;
+                // If user has already loaded multiple pages and periodic sync refreshed page 0,
+                // merge page 0 at the front instead of wiping scrolled pages.
+                if self.next_page > 1 && !self.active_envelopes.is_empty() {
+                    let mut merged = Vec::with_capacity(envelopes.len() + self.active_envelopes.len());
+                    let mut seen = HashSet::with_capacity(envelopes.len() + self.active_envelopes.len());
+                    for env in envelopes {
+                        if seen.insert(env.id.clone()) {
+                            merged.push(env);
+                        }
+                    }
+                    for env in std::mem::take(&mut self.active_envelopes) {
+                        if seen.insert(env.id.clone()) {
+                            merged.push(env);
+                        }
+                    }
+                    let unread = merged.iter().filter(|e| !e.is_read).count();
+                    self.unread_counts.insert(folder.clone(), unread);
+                    self.active_envelopes = merged;
+                    self.active_uid_set = seen;
+                    self.rebuild_visible_indices();
+                } else {
+                    self.set_active_envelopes(&folder, envelopes, has_more);
+                }
+
+                if self.selected_email_uid.is_none() {
+                    if let Some(first) = self.active_envelopes.first() {
                         let uid = first.id.clone();
                         self.selected_email_uid = Some(uid.clone());
                         self.request_message_body(&folder, &uid);
@@ -276,8 +478,26 @@ impl Workspace {
                 }
                 self.status_message = "Synced".into();
             }
+            BackendEvent::EnvelopesPageLoaded {
+                folder,
+                page,
+                envelopes,
+                has_more,
+            } => {
+                if folder == self.selected_folder {
+                    if page >= self.next_page {
+                        self.next_page = page + 1;
+                    }
+                    self.append_active_envelopes(&folder, envelopes, has_more);
+                    self.status_message = format!(
+                        "Loaded {} messages{}",
+                        self.active_envelopes.len(),
+                        if has_more { "" } else { " (all)" }
+                    );
+                }
+            }
             BackendEvent::MessageLoaded { folder, uid, body } => {
-                self.bodies.insert((folder, uid.clone()), body);
+                self.cache_body(folder, uid.clone(), body);
                 if self.loading_body_uid.as_deref() == Some(uid.as_str()) {
                     self.loading_body_uid = None;
                 }
@@ -293,6 +513,7 @@ impl Workspace {
                 self.status_message = msg;
             }
             BackendEvent::Error(err) => {
+                self.loading_more = false;
                 self.last_error = Some(err);
                 if !self.connected {
                     self.status_message = if self.is_demo_mode {
@@ -312,12 +533,15 @@ impl Workspace {
                 self.auth_status = Some(msg);
             }
             AuthEvent::Success { email } => {
-                self.auth_status = Some(format!("Signed in as {email}"));
+                self.config.update_account_email(&email);
+                self.auth_status = Some(format!("Signed in as {email} — connecting to IMAP…"));
                 self.last_error = None;
-                let _ = self.cmd_tx.send(BackendCommand::Reconnect);
+                let _ = self
+                    .cmd_tx
+                    .send(BackendCommand::UpdateConfig(self.config.clone()));
             }
             AuthEvent::Failed(err) => {
-                self.auth_status = Some(format!("Auth failed: {err}"));
+                self.auth_status = Some(format!("OAuth failed: {err}"));
             }
         }
         cx.notify();
@@ -325,51 +549,12 @@ impl Workspace {
 
     // ── Queries & helpers ─────────────────────────────────────────
 
-    pub fn visible_envelopes(&self) -> Vec<EnvelopeSummary> {
-        let list: Vec<EnvelopeSummary> = if self.active_route == ActiveRoute::Starred {
-            self.envelopes_by_folder
-                .values()
-                .flat_map(|v| v.iter().cloned())
-                .filter(|e| self.starred_uids.contains(&e.id))
-                .collect()
-        } else {
-            self.envelopes_by_folder
-                .get(&self.selected_folder)
-                .cloned()
-                .unwrap_or_default()
-        };
-
-        let query = self.search_query.trim().to_lowercase();
-        list.into_iter()
-            .filter(|e| match self.filter {
-                MailFilter::All => true,
-                MailFilter::Unread => !e.is_read,
-                MailFilter::Starred => self.starred_uids.contains(&e.id),
-            })
-            .filter(|e| {
-                if query.is_empty() {
-                    return true;
-                }
-                e.subject.to_lowercase().contains(&query)
-                    || e.from.to_lowercase().contains(&query)
-                    || e.to.to_lowercase().contains(&query)
-            })
-            .collect()
-    }
-
-    pub fn selected_envelope(&self) -> Option<EnvelopeSummary> {
+    pub fn selected_envelope(&self) -> Option<&EnvelopeSummary> {
         let uid = self.selected_email_uid.as_ref()?;
-        if let Some(list) = self.envelopes_by_folder.get(&self.selected_folder) {
-            if let Some(env) = list.iter().find(|e| &e.id == uid) {
-                return Some(env.clone());
-            }
-        }
-        for list in self.envelopes_by_folder.values() {
-            if let Some(env) = list.iter().find(|e| &e.id == uid) {
-                return Some(env.clone());
-            }
-        }
-        None
+        self.active_envelopes
+            .iter()
+            .find(|e| &e.id == uid)
+            .or_else(|| self.starred_envelopes.iter().find(|e| &e.id == uid))
     }
 
     pub fn selected_body(&self) -> Option<&String> {
@@ -385,10 +570,7 @@ impl Workspace {
     }
 
     pub fn unread_count_for(&self, folder: &str) -> usize {
-        self.envelopes_by_folder
-            .get(folder)
-            .map(|v| v.iter().filter(|e| !e.is_read).count())
-            .unwrap_or(0)
+        self.unread_counts.get(folder).copied().unwrap_or(0)
     }
 
     pub fn total_unread(&self) -> usize {
@@ -396,17 +578,17 @@ impl Workspace {
     }
 
     pub fn total_in_folder(&self) -> usize {
-        self.envelopes_by_folder
-            .get(&self.selected_folder)
-            .map(|v| v.len())
-            .unwrap_or(0)
+        self.active_envelopes.len()
     }
 
     // ── Actions ───────────────────────────────────────────────────
 
     pub fn set_route(&mut self, route: ActiveRoute, cx: &mut Context<Self>) {
-        self.active_route = route;
-        cx.notify();
+        if self.active_route != route {
+            self.active_route = route;
+            self.rebuild_visible_indices();
+            cx.notify();
+        }
     }
 
     pub fn set_theme(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
@@ -427,28 +609,52 @@ impl Workspace {
         self.active_route = ActiveRoute::Mail;
         if self.selected_folder != folder {
             self.selected_folder = folder.clone();
-            self.selected_email_uid = self
-                .envelopes_by_folder
-                .get(&folder)
-                .and_then(|v| v.first())
-                .map(|e| e.id.clone());
+            self.selected_email_uid = None;
+            // Immediately release the previous folder's envelopes from RAM!
+            self.clear_active_envelopes();
             if !self.is_demo_mode {
-                let _ = self.cmd_tx.send(BackendCommand::ListEnvelopes {
-                    folder: folder.clone(),
-                });
+                self.status_message = format!("Loading {folder}…");
+                let _ = self.cmd_tx.send(BackendCommand::ListEnvelopes { folder });
             }
-            if let Some(uid) = self.selected_email_uid.clone() {
-                self.request_message_body(&folder, &uid);
-            }
+        } else {
+            self.rebuild_visible_indices();
         }
+        cx.notify();
+    }
+
+    pub fn request_next_page(&mut self, cx: &mut Context<Self>) {
+        if self.is_demo_mode
+            || self.active_route != ActiveRoute::Mail
+            || !self.has_more_pages
+            || self.loading_more
+        {
+            return;
+        }
+        self.loading_more = true;
+        let page = self.next_page;
+        let folder = self.selected_folder.clone();
+        self.status_message = format!("Loading more messages (page {})…", page + 1);
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::LoadMoreEnvelopes { folder, page });
         cx.notify();
     }
 
     pub fn select_email(&mut self, uid: String, cx: &mut Context<Self>) {
         self.selected_email_uid = Some(uid.clone());
-        if let Some(list) = self.envelopes_by_folder.get_mut(&self.selected_folder) {
-            if let Some(env) = list.iter_mut().find(|e| e.id == uid) {
+        let mut marked_read = false;
+        if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+            if !env.is_read {
                 env.is_read = true;
+                marked_read = true;
+            }
+        }
+        if marked_read {
+            let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
+            self.unread_counts
+                .insert(self.selected_folder.clone(), unread);
+            if self.filter == MailFilter::Unread {
+                self.rebuild_visible_indices();
             }
         }
         let folder = self.selected_folder.clone();
@@ -471,15 +677,36 @@ impl Workspace {
     }
 
     pub fn toggle_star(&mut self, uid: &str, cx: &mut Context<Self>) {
-        if !self.starred_uids.remove(uid) {
+        if self.starred_uids.remove(uid) {
+            self.starred_envelopes.retain(|e| e.id != uid);
+        } else {
             self.starred_uids.insert(uid.to_string());
+            if let Some(env) = self.active_envelopes.iter().find(|e| e.id == uid).cloned() {
+                if !self.starred_envelopes.iter().any(|e| e.id == uid) {
+                    self.starred_envelopes.push(env);
+                }
+            }
+        }
+        if self.active_route == ActiveRoute::Starred || self.filter == MailFilter::Starred {
+            self.rebuild_visible_indices();
         }
         cx.notify();
     }
 
     pub fn set_filter(&mut self, filter: MailFilter, cx: &mut Context<Self>) {
-        self.filter = filter;
-        cx.notify();
+        if self.filter != filter {
+            self.filter = filter;
+            self.rebuild_visible_indices();
+            cx.notify();
+        }
+    }
+
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.rebuild_visible_indices();
+            cx.notify();
+        }
     }
 
     pub fn force_sync(&mut self, cx: &mut Context<Self>) {
@@ -499,13 +726,14 @@ impl Workspace {
             return;
         };
         let folder = self.selected_folder.clone();
-        if let Some(list) = self.envelopes_by_folder.get_mut(&folder) {
-            list.retain(|e| e.id != uid);
-        }
+        self.active_envelopes.retain(|e| e.id != uid);
+        self.active_uid_set.remove(&uid);
+        self.starred_envelopes.retain(|e| e.id != uid);
+        let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
+        self.unread_counts.insert(folder.clone(), unread);
+        self.rebuild_visible_indices();
         self.selected_email_uid = self
-            .envelopes_by_folder
-            .get(&folder)
-            .and_then(|v| v.first())
+            .visible_envelope_at(0)
             .map(|e| e.id.clone());
         if !self.is_demo_mode {
             let _ = self.cmd_tx.send(BackendCommand::Archive { folder, uid });
@@ -519,13 +747,14 @@ impl Workspace {
             return;
         };
         let folder = self.selected_folder.clone();
-        if let Some(list) = self.envelopes_by_folder.get_mut(&folder) {
-            list.retain(|e| e.id != uid);
-        }
+        self.active_envelopes.retain(|e| e.id != uid);
+        self.active_uid_set.remove(&uid);
+        self.starred_envelopes.retain(|e| e.id != uid);
+        let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
+        self.unread_counts.insert(folder.clone(), unread);
+        self.rebuild_visible_indices();
         self.selected_email_uid = self
-            .envelopes_by_folder
-            .get(&folder)
-            .and_then(|v| v.first())
+            .visible_envelope_at(0)
             .map(|e| e.id.clone());
         if !self.is_demo_mode {
             let _ = self.cmd_tx.send(BackendCommand::Delete { folder, uid });
@@ -548,7 +777,7 @@ impl Workspace {
     }
 
     pub fn open_reply(&mut self, reply_all: bool, cx: &mut Context<Self>) {
-        let Some(env) = self.selected_envelope() else {
+        let Some(env) = self.selected_envelope().cloned() else {
             return;
         };
         let target = if !env.reply_to.is_empty() {
@@ -582,7 +811,7 @@ impl Workspace {
     }
 
     pub fn open_forward(&mut self, cx: &mut Context<Self>) {
-        let Some(env) = self.selected_envelope() else {
+        let Some(env) = self.selected_envelope().cloned() else {
             return;
         };
         let original = self.selected_body().cloned().unwrap_or_default();
@@ -741,7 +970,10 @@ impl Workspace {
 
     pub fn handle_text_input(&mut self, text: &str, cx: &mut Context<Self>) {
         match self.active_input {
-            ActiveInput::Search => self.search_query.push_str(text),
+            ActiveInput::Search => {
+                self.search_query.push_str(text);
+                self.rebuild_visible_indices();
+            }
             ActiveInput::CommandPalette => {
                 self.command_palette_query.push_str(text);
                 self.command_palette_index = 0;
@@ -758,6 +990,7 @@ impl Workspace {
         match self.active_input {
             ActiveInput::Search => {
                 self.search_query.pop();
+                self.rebuild_visible_indices();
             }
             ActiveInput::CommandPalette => {
                 self.command_palette_query.pop();
@@ -805,11 +1038,7 @@ pub fn sender_initials(from: &str) -> String {
     let parts: Vec<&str> = name.split_whitespace().collect();
     match parts.as_slice() {
         [] => "?".into(),
-        [single] => single
-            .chars()
-            .take(2)
-            .collect::<String>()
-            .to_uppercase(),
+        [single] => single.chars().take(2).collect::<String>().to_uppercase(),
         [first, .., last] => {
             let mut s = String::new();
             if let Some(c) = first.chars().next() {

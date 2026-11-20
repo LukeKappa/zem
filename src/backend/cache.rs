@@ -73,6 +73,7 @@ impl EmailCache {
             "ALTER TABLE envelopes ADD COLUMN reply_to TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE envelopes ADD COLUMN message_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE envelopes ADD COLUMN raw_date TEXT NOT NULL DEFAULT ''",
+            "CREATE INDEX IF NOT EXISTS idx_envelopes_folder_date ON envelopes(folder, raw_date DESC)",
         ];
         for sql in &migrations {
             // Ignore errors — "duplicate column name" means already migrated.
@@ -167,6 +168,80 @@ impl EmailCache {
 
         let mut result = vec![];
         if let Ok(rows) = stmt.query_map(params![folder], |row| {
+            Ok(EnvelopeSummary {
+                id: row.get(0)?,
+                from: row.get(1)?,
+                subject: row.get(2)?,
+                date: row.get(3)?,
+                is_read: row.get::<_, i32>(4)? != 0,
+                to: row.get::<_, String>(5).unwrap_or_default(),
+                cc: row.get::<_, String>(6).unwrap_or_default(),
+                reply_to: row.get::<_, String>(7).unwrap_or_default(),
+                message_id: row.get::<_, String>(8).unwrap_or_default(),
+                raw_date: row.get::<_, String>(9).unwrap_or_default(),
+            })
+        }) {
+            for r in rows.flatten() {
+                result.push(r);
+            }
+        }
+        result
+    }
+
+    /// Incrementally insert or update a page of envelopes without deleting older cached pages.
+    pub fn upsert_envelopes(&self, folder: &str, envelopes: &[EnvelopeSummary]) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("tx: {e}"))?;
+
+        let mut stmt = tx
+            .prepare(
+                "INSERT OR REPLACE INTO envelopes \
+                 (uid, folder, sender, subject, date, is_read, recipient, cc, reply_to, message_id, raw_date) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )
+            .map_err(|e| format!("prepare: {e}"))?;
+
+        for env in envelopes {
+            stmt.execute(params![
+                env.id,
+                folder,
+                env.from,
+                env.subject,
+                env.date,
+                env.is_read as i32,
+                env.to,
+                env.cc,
+                env.reply_to,
+                env.message_id,
+                env.raw_date,
+            ])
+            .map_err(|e| format!("upsert envelope: {e}"))?;
+        }
+        drop(stmt);
+
+        tx.commit().map_err(|e| format!("commit: {e}"))?;
+        Ok(())
+    }
+
+    /// Load a bounded page of envelopes ordered newest-first.
+    pub fn load_envelopes_page(
+        &self,
+        folder: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<EnvelopeSummary> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT uid, sender, subject, date, is_read, recipient, cc, reply_to, message_id, raw_date \
+             FROM envelopes WHERE folder = ?1 ORDER BY raw_date DESC LIMIT ?2 OFFSET ?3",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+
+        let mut result = Vec::with_capacity(limit.min(256));
+        if let Ok(rows) = stmt.query_map(params![folder, limit as i64, offset as i64], |row| {
             Ok(EnvelopeSummary {
                 id: row.get(0)?,
                 from: row.get(1)?,

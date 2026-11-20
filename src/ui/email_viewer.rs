@@ -23,7 +23,7 @@ impl Render for EmailViewer {
         let ws = self.workspace.read(cx);
         let theme = ws.theme.clone();
         let envelope = ws.selected_envelope();
-        let body = ws.selected_body().cloned();
+        let body = ws.selected_body();
         let is_loading = envelope
             .as_ref()
             .and_then(|e| ws.loading_body_uid.as_ref().map(|uid| uid == &e.id))
@@ -119,8 +119,9 @@ impl Render for EmailViewer {
                 .child(label)
         };
 
-        // Render formatted message body with quote-line detection
-        let mut body_view = v_flex().gap(px(6.)).w_full();
+        // Render formatted message body with paragraph grouping & block cap for low RAM
+        const MAX_BODY_BLOCKS: usize = 300;
+        let mut body_view = v_flex().gap(px(10.)).w_full();
         if is_loading && body.is_none() {
             body_view = body_view.child(
                 div()
@@ -129,31 +130,81 @@ impl Render for EmailViewer {
                     .child("Loading message body…"),
             );
         } else if let Some(text) = body {
-            for line in text.lines() {
-                if line.trim().is_empty() {
-                    body_view = body_view.child(div().h(px(8.)));
-                } else if line.trim_start().starts_with('>') {
-                    let quoted: SharedString =
-                        line.trim_start().trim_start_matches('>').trim().to_string().into();
-                    body_view = body_view.child(
-                        div()
-                            .pl(px(12.))
-                            .py(px(2.))
-                            .border_l_2()
-                            .border_color(theme.accent)
-                            .text_size(px(13.))
-                            .text_color(theme.text_tertiary)
-                            .child(quoted),
-                    );
-                } else {
-                    body_view = body_view.child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(line.to_string())),
-                    );
+            let mut blocks = 0usize;
+            let mut truncated = false;
+            let mut para_buf = String::new();
+            let mut quote_buf = String::new();
+
+            let flush_para = |buf: &mut String, view: Div, blocks: &mut usize| -> Div {
+                if buf.is_empty() {
+                    return view;
                 }
+                *blocks += 1;
+                let content: SharedString = std::mem::take(buf).into();
+                view.child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(theme.text_primary)
+                        .child(content),
+                )
+            };
+
+            let flush_quote = |buf: &mut String, view: Div, blocks: &mut usize| -> Div {
+                if buf.is_empty() {
+                    return view;
+                }
+                *blocks += 1;
+                let content: SharedString = std::mem::take(buf).into();
+                view.child(
+                    div()
+                        .pl(px(12.))
+                        .py(px(4.))
+                        .border_l_2()
+                        .border_color(theme.accent)
+                        .text_size(px(12.5))
+                        .line_height(px(19.))
+                        .text_color(theme.text_tertiary)
+                        .child(content),
+                )
+            };
+
+            for line in text.lines() {
+                if blocks >= MAX_BODY_BLOCKS {
+                    truncated = true;
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    body_view = flush_para(&mut para_buf, body_view, &mut blocks);
+                    body_view = flush_quote(&mut quote_buf, body_view, &mut blocks);
+                } else if line.trim_start().starts_with('>') {
+                    body_view = flush_para(&mut para_buf, body_view, &mut blocks);
+                    let q = line.trim_start().trim_start_matches('>').trim();
+                    if !quote_buf.is_empty() {
+                        quote_buf.push('\n');
+                    }
+                    quote_buf.push_str(q);
+                } else {
+                    body_view = flush_quote(&mut quote_buf, body_view, &mut blocks);
+                    if !para_buf.is_empty() {
+                        para_buf.push('\n');
+                    }
+                    para_buf.push_str(line);
+                }
+            }
+
+            if !truncated {
+                body_view = flush_para(&mut para_buf, body_view, &mut blocks);
+                body_view = flush_quote(&mut quote_buf, body_view, &mut blocks);
+            } else {
+                body_view = body_view.child(
+                    div()
+                        .pt(px(8.))
+                        .text_size(px(12.))
+                        .text_color(theme.text_tertiary)
+                        .child("… remaining content truncated to keep memory low."),
+                );
             }
         } else {
             body_view = body_view.child(

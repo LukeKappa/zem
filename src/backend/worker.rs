@@ -23,6 +23,8 @@ use super::connection::{build_account_config, build_imap_context, build_smtp_bac
 use super::types::{BackendCommand, BackendEvent, EnvelopeSummary, Draft};
 
 const MAX_BACKOFF: u64 = 60;
+/// Number of envelopes fetched per IMAP page to keep RAM and network latency bounded.
+pub const ENVELOPE_PAGE_SIZE: usize = 100;
 
 struct IdleTask {
     stop_tx: Option<oneshot::Sender<()>>,
@@ -228,9 +230,9 @@ pub async fn worker_loop(
                             }
                         }
 
-                        // Cache-first
+                        // Cache-first: load only the first bounded page from SQLite
                         if let Some(c) = cache.as_ref() {
-                            let cached = c.load_envelopes(&folder);
+                            let cached = c.load_envelopes_page(&folder, ENVELOPE_PAGE_SIZE, 0);
                             if !cached.is_empty() {
                                 let _ = event_tx.send(BackendEvent::EnvelopesLoaded {
                                     folder: folder.clone(),
@@ -240,6 +242,24 @@ pub async fn worker_loop(
                         }
                         if let Some(ref imap) = imap_backend {
                             handle_list_envelopes(imap, &event_tx, &folder, cache.as_ref()).await;
+                        }
+                    }
+                    BackendCommand::LoadMoreEnvelopes { folder, page } => {
+                        if let Some(ref imap) = imap_backend {
+                            handle_list_envelopes_page(imap, &event_tx, &folder, page, cache.as_ref()).await;
+                        } else if let Some(c) = cache.as_ref() {
+                            let cached = c.load_envelopes_page(
+                                &folder,
+                                ENVELOPE_PAGE_SIZE,
+                                page * ENVELOPE_PAGE_SIZE,
+                            );
+                            let has_more = cached.len() >= ENVELOPE_PAGE_SIZE;
+                            let _ = event_tx.send(BackendEvent::EnvelopesPageLoaded {
+                                folder,
+                                page,
+                                envelopes: cached,
+                                has_more,
+                            });
                         }
                     }
                     BackendCommand::GetMessage { folder, uid } => {
@@ -513,28 +533,14 @@ async fn handle_list_envelopes<T: BackendContext>(
 {
     let opts = ListEnvelopesOptions {
         page: 0,
-        page_size: usize::MAX,
+        page_size: ENVELOPE_PAGE_SIZE,
         ..Default::default()
     };
     match ListEnvelopes::list_envelopes(imap, folder, opts).await {
         Ok(envelopes) => {
-            let summaries: Vec<EnvelopeSummary> = envelopes
-                .iter()
-                .map(|e| EnvelopeSummary {
-                    id: e.id.clone(),
-                    from: e.from.to_string(),
-                    to: e.to.to_string(),
-                    cc: String::new(),
-                    reply_to: String::new(),
-                    subject: e.subject.clone(),
-                    date: e.date.format("%Y-%m-%d").to_string(),
-                    raw_date: e.date.to_rfc3339(),
-                    message_id: e.message_id.clone(),
-                    is_read: e.flags.contains(&email::flag::Flag::Seen),
-                })
-                .collect();
+            let summaries = map_envelopes(&envelopes);
             if let Some(c) = cache {
-                let _ = c.save_envelopes(folder, &summaries);
+                let _ = c.upsert_envelopes(folder, &summaries);
             }
             let _ = tx.send(BackendEvent::EnvelopesLoaded {
                 folder: folder.to_string(),
@@ -542,9 +548,81 @@ async fn handle_list_envelopes<T: BackendContext>(
             });
         }
         Err(e) => {
-            let _ = tx.send(BackendEvent::Error(e.to_string()));
+            let msg = e.to_string();
+            // Empty mailbox / out-of-bounds page 0 means 0 messages
+            if msg.contains("out of bounds") {
+                let _ = tx.send(BackendEvent::EnvelopesLoaded {
+                    folder: folder.to_string(),
+                    envelopes: Vec::new(),
+                });
+            } else {
+                let _ = tx.send(BackendEvent::Error(msg));
+            }
         }
     }
+}
+
+async fn handle_list_envelopes_page<T: BackendContext>(
+    imap: &Backend<T>,
+    tx: &flume::Sender<BackendEvent>,
+    folder: &str,
+    page: usize,
+    cache: Option<&EmailCache>,
+) where
+    Backend<T>: ListEnvelopes,
+{
+    let opts = ListEnvelopesOptions {
+        page,
+        page_size: ENVELOPE_PAGE_SIZE,
+        ..Default::default()
+    };
+    match ListEnvelopes::list_envelopes(imap, folder, opts).await {
+        Ok(envelopes) => {
+            let summaries = map_envelopes(&envelopes);
+            let has_more = summaries.len() >= ENVELOPE_PAGE_SIZE;
+            if let Some(c) = cache {
+                let _ = c.upsert_envelopes(folder, &summaries);
+            }
+            let _ = tx.send(BackendEvent::EnvelopesPageLoaded {
+                folder: folder.to_string(),
+                page,
+                envelopes: summaries,
+                has_more,
+            });
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("out of bounds") {
+                // Reached the end of the mailbox cleanly
+                let _ = tx.send(BackendEvent::EnvelopesPageLoaded {
+                    folder: folder.to_string(),
+                    page,
+                    envelopes: Vec::new(),
+                    has_more: false,
+                });
+            } else {
+                let _ = tx.send(BackendEvent::Error(msg));
+            }
+        }
+    }
+}
+
+fn map_envelopes(envelopes: &email::envelope::Envelopes) -> Vec<EnvelopeSummary> {
+    envelopes
+        .iter()
+        .map(|e| EnvelopeSummary {
+            id: e.id.clone(),
+            from: e.from.to_string(),
+            to: e.to.to_string(),
+            cc: String::new(),
+            reply_to: String::new(),
+            subject: e.subject.clone(),
+            date: e.date.format("%Y-%m-%d").to_string(),
+            raw_date: e.date.to_rfc3339(),
+            message_id: e.message_id.clone(),
+            is_read: e.flags.contains(&email::flag::Flag::Seen),
+        })
+        .collect()
 }
 
 async fn handle_get_message<T: BackendContext>(

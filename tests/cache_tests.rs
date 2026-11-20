@@ -222,3 +222,50 @@ fn test_clear_all() {
     assert!(cache.load_message("INBOX", "1").is_none());
     assert!(cache.load_pending_actions().is_empty());
 }
+
+#[test]
+fn test_upsert_and_paginated_envelopes() {
+    let cache = setup_cache();
+    let page1: Vec<EnvelopeSummary> = (1..=5)
+        .map(|i| EnvelopeSummary {
+            id: format!("uid-{i}"),
+            from: format!("user{i}@example.com"),
+            to: "me@example.com".into(),
+            cc: String::new(),
+            reply_to: String::new(),
+            subject: format!("Subject {i}"),
+            date: format!("2026-11-{i:02}"),
+            raw_date: format!("2026-11-{i:02}T10:00:00Z"),
+            message_id: format!("<{i}@example.com>"),
+            is_read: i % 2 == 0,
+        })
+        .collect();
+    let page2: Vec<EnvelopeSummary> = (6..=10)
+        .map(|i| EnvelopeSummary {
+            id: format!("uid-{i}"),
+            from: format!("user{i}@example.com"),
+            to: "me@example.com".into(),
+            cc: String::new(),
+            reply_to: String::new(),
+            subject: format!("Subject {i}"),
+            date: format!("2026-11-{i:02}"),
+            raw_date: format!("2026-11-{i:02}T10:00:00Z"),
+            message_id: format!("<{i}@example.com>"),
+            is_read: true,
+        })
+        .collect();
+
+    cache.upsert_envelopes("All Mail", &page1).unwrap();
+    cache.upsert_envelopes("All Mail", &page2).unwrap();
+
+    // Newest-first pagination
+    let first_3 = cache.load_envelopes_page("All Mail", 3, 0);
+    assert_eq!(first_3.len(), 3);
+    assert_eq!(first_3[0].id, "uid-10");
+    assert_eq!(first_3[2].id, "uid-8");
+
+    let next_3 = cache.load_envelopes_page("All Mail", 3, 3);
+    assert_eq!(next_3.len(), 3);
+    assert_eq!(next_3[0].id, "uid-7");
+    assert_eq!(next_3[2].id, "uid-5");
+}
