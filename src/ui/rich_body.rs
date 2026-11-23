@@ -56,13 +56,34 @@ pub enum RichImageSource {
 
 #[derive(Clone, Debug)]
 pub enum RichBlock {
-    Heading { level: u8, text: String },
-    Paragraph { text: String },
-    Quote { text: String },
-    ListItem { text: String },
-    CodeBlock { text: String },
-    Link { label: String, url: String },
-    Image { source: RichImageSource, alt: String },
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    Quote {
+        text: String,
+    },
+    ListItem {
+        text: String,
+    },
+    CodeBlock {
+        text: String,
+    },
+    Link {
+        label: String,
+        url: String,
+        is_button: bool,
+    },
+    Image {
+        source: RichImageSource,
+        alt: String,
+        width: Option<f32>,
+        height: Option<f32>,
+        href: Option<String>,
+    },
     Divider,
 }
 
@@ -110,13 +131,15 @@ impl RichDocument {
             if let Some(ref html) = payload.html {
                 let mut doc = parse_html_to_document(html, &cid_map, &raw_text);
                 doc.raw_html = Some(html.clone());
-                // If the email had attached images not referenced via cid:, append them at the end.
                 if doc.inline_image_count == 0 && !extra_images.is_empty() {
                     for (name, img) in extra_images.into_iter().take(4) {
                         doc.inline_image_count += 1;
                         doc.blocks.push(RichBlock::Image {
                             source: RichImageSource::Embedded(img),
                             alt: name,
+                            width: None,
+                            height: None,
+                            href: None,
                         });
                     }
                 }
@@ -129,12 +152,14 @@ impl RichDocument {
                 doc.blocks.push(RichBlock::Image {
                     source: RichImageSource::Embedded(img),
                     alt: name,
+                    width: None,
+                    height: None,
+                    href: None,
                 });
             }
             return doc;
         }
 
-        // Legacy cached raw HTML (e.g. if raw string starts with <html / <!doctype)
         let trimmed = raw.trim_start();
         if trimmed.starts_with("<!DOCTYPE")
             || trimmed.starts_with("<!doctype")
@@ -235,17 +260,17 @@ fn parse_plain_text_document(text: &str) -> RichDocument {
     let mut truncated = false;
 
     let flush_para = |buf: &mut String, out: &mut Vec<RichBlock>| {
-        if !buf.is_empty() {
-            out.push(RichBlock::Paragraph {
-                text: std::mem::take(buf),
-            });
+        let cleaned = strip_invisible_chars(buf);
+        buf.clear();
+        if !cleaned.trim().is_empty() {
+            out.push(RichBlock::Paragraph { text: cleaned });
         }
     };
     let flush_quote = |buf: &mut String, out: &mut Vec<RichBlock>| {
-        if !buf.is_empty() {
-            out.push(RichBlock::Quote {
-                text: std::mem::take(buf),
-            });
+        let cleaned = strip_invisible_chars(buf);
+        buf.clear();
+        if !cleaned.trim().is_empty() {
+            out.push(RichBlock::Quote { text: cleaned });
         }
     };
 
@@ -289,8 +314,11 @@ fn parse_plain_text_document(text: &str) -> RichDocument {
 }
 
 /// Lightweight streaming HTML -> `RichDocument` parser.
-/// Extracts headings, paragraphs, blockquotes, lists, links, `<hr>`, and `<img>`
-/// (both `cid:` / `data:` inline images and `https://` remote images, filtering 1x1 trackers).
+/// - Skips `<style>`, `<script>`, `<head>`, `<title>`, and hidden preheader blocks
+///   (`display:none`, `visibility:hidden`, `opacity:0`, `max-height:0`, `font-size:0`, `hidden`).
+/// - Strips invisible soft-hyphen / zero-width preheader padding (`&shy;`, `&zwnj;`, etc.).
+/// - Preserves HTML `width`/`height` on `<img>` so small icons stay crisp `16–24px`.
+/// - Makes linked images (`<a><img/></a>`) clickable directly instead of emitting raw tracking URLs.
 fn parse_html_to_document(
     html: &str,
     cid_map: &HashMap<String, Arc<Image>>,
@@ -302,13 +330,17 @@ fn parse_html_to_document(
     let mut truncated = false;
 
     let mut text_buf = String::new();
-    let mut in_skip_tag: Option<&'static str> = None;
     let mut quote_depth = 0usize;
     let mut heading_level: Option<u8> = None;
     let mut in_list_item = false;
     let mut in_pre = false;
     let mut active_link_url: Option<String> = None;
+    let mut active_link_is_button = false;
+    let mut active_link_had_image = false;
     let mut link_label_buf = String::new();
+
+    // Stack of hidden container tags (e.g. preheader <div style="display:none">)
+    let mut hidden_tag_stack: Vec<String> = Vec::new();
 
     let flush_text = |buf: &mut String,
                       out: &mut Vec<RichBlock>,
@@ -316,12 +348,13 @@ fn parse_html_to_document(
                       quote_depth: usize,
                       in_list_item: bool,
                       in_pre: bool| {
-        let content = if in_pre {
-            buf.trim_end().to_string()
-        } else {
-            collapse_whitespace(buf)
-        };
+        let stripped = strip_invisible_chars(buf);
         buf.clear();
+        let content = if in_pre {
+            stripped.trim_end().to_string()
+        } else {
+            collapse_whitespace(&stripped)
+        };
         if content.is_empty() {
             return;
         }
@@ -365,10 +398,11 @@ fn parse_html_to_document(
             i += close_rel + 2;
 
             let trimmed = tag_raw.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('?') {
                 continue;
             }
             let is_closing = trimmed.starts_with('/');
+            let is_self_closing = trimmed.ends_with('/');
             let tag_body = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
             let tag_name = tag_body
                 .split(|c: char| c.is_whitespace() || c == '/')
@@ -376,29 +410,49 @@ fn parse_html_to_document(
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
-            if let Some(skip) = in_skip_tag {
-                if is_closing && tag_name == skip {
-                    in_skip_tag = None;
+            // Skip raw-text elements immediately
+            if !is_closing && matches!(tag_name.as_str(), "style" | "script" | "head" | "title") {
+                let closing = format!("</{tag_name}");
+                if let Some(end_rel) = find_ascii_case_insensitive(&html[i..], &closing) {
+                    let after_close = i + end_rel + closing.len();
+                    if let Some(gt_rel) = html[after_close..].find('>') {
+                        i = after_close + gt_rel + 1;
+                    } else {
+                        i = bytes.len();
+                    }
+                } else {
+                    i = bytes.len();
                 }
+                continue;
+            }
+
+            // If we are inside a hidden subtree (e.g. preheader div with display:none),
+            // track matching open/close tags until we exit the hidden root.
+            if !hidden_tag_stack.is_empty() {
+                if is_closing {
+                    if let Some(pos) = hidden_tag_stack.iter().rposition(|t| t == &tag_name) {
+                        hidden_tag_stack.truncate(pos);
+                    }
+                } else if !is_self_closing && !is_void_html_tag(&tag_name) {
+                    if hidden_tag_stack.last().map(String::as_str) == Some(tag_name.as_str()) {
+                        hidden_tag_stack.push(tag_name);
+                    }
+                }
+                continue;
+            }
+
+            // Detect hidden elements (preheaders, screen-reader-only / collapsed email spacers)
+            if !is_closing
+                && !is_self_closing
+                && !is_void_html_tag(&tag_name)
+                && is_hidden_element(tag_body)
+            {
+                hidden_tag_stack.push(tag_name);
                 continue;
             }
 
             if !is_closing {
                 match tag_name.as_str() {
-                    "style" | "script" | "head" | "title" => {
-                        let closing = format!("</{tag_name}");
-                        if let Some(end_rel) = find_ascii_case_insensitive(&html[i..], &closing) {
-                            let after_close = i + end_rel + closing.len();
-                            if let Some(gt_rel) = html[after_close..].find('>') {
-                                i = after_close + gt_rel + 1;
-                            } else {
-                                i = bytes.len();
-                            }
-                        } else {
-                            i = bytes.len();
-                        }
-                        continue;
-                    }
                     "br" => {
                         if active_link_url.is_some() {
                             link_label_buf.push(' ');
@@ -478,12 +532,14 @@ fn parse_html_to_document(
                     }
                     "a" => {
                         if let Some(href) = extract_attr(tag_body, "href") {
-                            let href = decode_html_entities(&href);
+                            let href = decode_html_entities(&href).trim().to_string();
                             if href.starts_with("http://")
                                 || href.starts_with("https://")
                                 || href.starts_with("mailto:")
                             {
                                 active_link_url = Some(href);
+                                active_link_is_button = looks_like_cta_button(tag_body);
+                                active_link_had_image = false;
                                 link_label_buf.clear();
                             }
                         }
@@ -518,11 +574,23 @@ fn parse_html_to_document(
                                         in_list_item,
                                         in_pre,
                                     );
+                                    let width = extract_dimension(tag_body, "width");
+                                    let height = extract_dimension(tag_body, "height");
+                                    let href = active_link_url.clone();
+                                    if active_link_url.is_some() {
+                                        active_link_had_image = true;
+                                    }
                                     match &source {
                                         RichImageSource::Embedded(_) => inline_image_count += 1,
                                         RichImageSource::Remote(_) => remote_image_count += 1,
                                     }
-                                    blocks.push(RichBlock::Image { source, alt });
+                                    blocks.push(RichBlock::Image {
+                                        source,
+                                        alt,
+                                        width,
+                                        height,
+                                        href,
+                                    });
                                 }
                             }
                         }
@@ -587,8 +655,21 @@ fn parse_html_to_document(
                     }
                     "a" => {
                         if let Some(url) = active_link_url.take() {
-                            let label = collapse_whitespace(&link_label_buf);
+                            let is_button = active_link_is_button;
+                            let had_image = active_link_had_image;
+                            active_link_is_button = false;
+                            active_link_had_image = false;
+
+                            let cleaned = strip_invisible_chars(&link_label_buf);
+                            let label = collapse_whitespace(&cleaned);
                             link_label_buf.clear();
+
+                            // If this <a> only wrapped an <img>, the image itself is already clickable —
+                            // don't dump a raw tracking URL bar underneath it!
+                            if label.is_empty() && had_image {
+                                continue;
+                            }
+
                             if !url.is_empty() {
                                 flush_text(
                                     &mut text_buf,
@@ -598,10 +679,15 @@ fn parse_html_to_document(
                                     in_list_item,
                                     in_pre,
                                 );
-                                let display = if label.is_empty() { url.clone() } else { label };
+                                let display = if label.is_empty() {
+                                    shorten_url_display(&url)
+                                } else {
+                                    label
+                                };
                                 blocks.push(RichBlock::Link {
                                     label: display,
                                     url,
+                                    is_button,
                                 });
                             }
                         }
@@ -611,11 +697,13 @@ fn parse_html_to_document(
             }
         } else {
             let next_tag = html[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
-            let decoded = decode_html_entities(&html[i..next_tag]);
-            if active_link_url.is_some() {
-                link_label_buf.push_str(&decoded);
-            } else {
-                text_buf.push_str(&decoded);
+            if hidden_tag_stack.is_empty() {
+                let decoded = decode_html_entities(&html[i..next_tag]);
+                if active_link_url.is_some() {
+                    link_label_buf.push_str(&decoded);
+                } else {
+                    text_buf.push_str(&decoded);
+                }
             }
             i = next_tag;
         }
@@ -642,6 +730,121 @@ fn parse_html_to_document(
     }
 }
 
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+/// Detect hidden preheader / screen-reader / invisible spacer elements in HTML emails.
+fn is_hidden_element(tag_body: &str) -> bool {
+    let lower = tag_body.to_ascii_lowercase();
+    if lower.contains(" hidden") || lower.contains("aria-hidden=\"true\"") {
+        return true;
+    }
+    if let Some(style) = extract_attr(tag_body, "style") {
+        let compact: String = style
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if compact.contains("display:none")
+            || compact.contains("visibility:hidden")
+            || compact.contains("mso-hide:all")
+            || compact.contains("opacity:0;")
+            || compact.ends_with("opacity:0")
+            || compact.contains("max-height:0")
+            || compact.contains("font-size:0")
+            || (compact.contains("overflow:hidden") && compact.contains("height:0"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Heuristic: does an `<a>` tag look like a styled CTA button (background color / border / padding)?
+fn looks_like_cta_button(tag_body: &str) -> bool {
+    if let Some(style) = extract_attr(tag_body, "style") {
+        let lower = style.to_ascii_lowercase();
+        if lower.contains("background-color")
+            || lower.contains("background:")
+            || lower.contains("border-radius")
+            || lower.contains("border:")
+        {
+            return true;
+        }
+    }
+    if let Some(class) = extract_attr(tag_body, "class") {
+        let lower = class.to_ascii_lowercase();
+        if lower.contains("btn") || lower.contains("button") || lower.contains("cta") {
+            return true;
+        }
+    }
+    false
+}
+
+fn shorten_url_display(url: &str) -> String {
+    if url.len() <= 56 {
+        return url.to_string();
+    }
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            return format!("{host}…");
+        }
+    }
+    format!("{}…", &url[..52])
+}
+
+/// Extract numeric pixel dimension from HTML attribute (`width="20"`) or inline CSS (`style="width:20px"`).
+fn extract_dimension(tag_body: &str, prop: &str) -> Option<f32> {
+    if let Some(val) = extract_attr(tag_body, prop) {
+        if let Some(px_val) = parse_px_number(&val) {
+            return Some(px_val);
+        }
+    }
+    if let Some(style) = extract_attr(tag_body, "style") {
+        for decl in style.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(prop) {
+                    if let Some(px_val) = parse_px_number(v) {
+                        return Some(px_val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_px_number(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.ends_with('%') || trimmed == "auto" {
+        return None;
+    }
+    let num = trimmed.trim_end_matches("px").trim();
+    let v = num.parse::<f32>().ok()?;
+    if v > 0.0 && v.is_finite() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
@@ -652,16 +855,19 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 fn is_tracking_pixel(tag_body: &str, src: &str) -> bool {
-    let is_one_px = |attr: &str| {
-        extract_attr(tag_body, attr)
-            .map(|v| matches!(v.trim().trim_end_matches("px"), "0" | "1"))
+    let is_tiny = |attr: &str| {
+        extract_dimension(tag_body, attr)
+            .map(|v| v <= 2.0)
             .unwrap_or(false)
     };
-    if is_one_px("width") && is_one_px("height") {
+    if is_tiny("width") && is_tiny("height") {
         return true;
     }
     let lower = src.to_ascii_lowercase();
-    lower.contains("open.gif") || lower.contains("/track/") || lower.contains("pixel.")
+    lower.contains("open.gif")
+        || lower.contains("/track/")
+        || lower.contains("pixel.")
+        || lower.contains("/open?")
 }
 
 fn extract_attr(tag_body: &str, attr: &str) -> Option<String> {
@@ -693,6 +899,29 @@ fn extract_attr(tag_body: &str, attr: &str) -> Option<String> {
     None
 }
 
+/// Remove invisible Unicode formatting & email preheader padding characters
+/// (`&shy;` U+00AD, `&zwnj;` U+200C, `&zwj;` U+200D, U+034F, U+FEFF, etc.).
+fn strip_invisible_chars(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{061C}'
+                    | '\u{115F}'
+                    | '\u{1160}'
+                    | '\u{17B4}'
+                    | '\u{17B5}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect()
+}
+
 fn collapse_whitespace(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = true;
@@ -718,7 +947,9 @@ pub fn html_to_plain_text(html: &str) -> String {
     let mut out = String::new();
     for block in doc.blocks {
         match block {
-            RichBlock::Heading { text, .. } | RichBlock::Paragraph { text } | RichBlock::CodeBlock { text } => {
+            RichBlock::Heading { text, .. }
+            | RichBlock::Paragraph { text }
+            | RichBlock::CodeBlock { text } => {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
@@ -738,7 +969,7 @@ pub fn html_to_plain_text(html: &str) -> String {
                 out.push_str("• ");
                 out.push_str(&text);
             }
-            RichBlock::Link { label, url } => {
+            RichBlock::Link { label, url, .. } => {
                 if !out.is_empty() {
                     out.push('\n');
                 }
@@ -760,7 +991,7 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';').filter(|&p| p <= 10) {
+        if let Some(semi) = after.find(';').filter(|&p| p <= 12) {
             let entity = &after[..semi];
             let decoded = match entity {
                 "amp" => Some('&'),
@@ -768,11 +999,24 @@ fn decode_html_entities(input: &str) -> String {
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" | "#39" => Some('\''),
-                "nbsp" => Some(' '),
+                "nbsp" | "ensp" | "emsp" | "thinsp" | "hairsp" => Some(' '),
+                "shy" => Some('\u{00AD}'),
+                "zwnj" => Some('\u{200C}'),
+                "zwj" => Some('\u{200D}'),
                 "ndash" => Some('–'),
                 "mdash" => Some('—'),
                 "hellip" => Some('…'),
+                "middot" => Some('·'),
+                "bull" => Some('•'),
                 "copy" => Some('©'),
+                "reg" => Some('®'),
+                "trade" => Some('™'),
+                "lsquo" => Some('‘'),
+                "rsquo" => Some('’'),
+                "ldquo" => Some('“'),
+                "rdquo" => Some('”'),
+                "euro" => Some('€'),
+                "pound" => Some('£'),
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                     u32::from_str_radix(&entity[2..], 16)
                         .ok()

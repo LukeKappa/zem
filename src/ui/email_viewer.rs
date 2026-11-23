@@ -258,94 +258,149 @@ impl Render for EmailViewer {
                                     .child(SharedString::from(text.clone())),
                             );
                         }
-                        RichBlock::Link { label, url } => {
+                        RichBlock::Link {
+                            label,
+                            url,
+                            is_button,
+                        } => {
                             let target_url = url.clone();
-                            body_view = body_view.child(
-                                h_flex()
-                                    .id(SharedString::from(format!("rich-link-{b_idx}")))
-                                    .w_full()
-                                    .px(px(10.))
-                                    .py(px(5.))
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .rounded(theme.radius_sm)
-                                    .bg(theme.background)
-                                    .border_1()
-                                    .border_color(theme.hairline)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.nav_hover))
-                                    .on_click(move |_, _, _| {
-                                        let _ = open::that(&target_url);
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.accent)
-                                            .child("↗"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .overflow_x_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(px(12.))
-                                            .text_color(theme.accent)
-                                            .child(SharedString::from(label.clone())),
-                                    ),
-                            );
-                        }
-                        RichBlock::Image { source, alt } => match source {
-                            RichImageSource::Embedded(image) => {
+                            if *is_button {
                                 body_view = body_view.child(
-                                    div()
-                                        .py(px(4.))
-                                        .max_w(px(640.))
-                                        .rounded(theme.radius_md)
-                                        .overflow_hidden()
-                                        .child(
-                                            img(image.clone())
-                                                .max_w(px(640.))
-                                                .max_h(px(420.))
-                                                .object_fit(ObjectFit::Contain),
-                                        ),
+                                    h_flex().pt(px(2.)).child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("rich-link-{b_idx}")))
+                                            .h(px(32.))
+                                            .px(px(14.))
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .rounded(theme.radius_md)
+                                            .bg(theme.accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(move |_, _, _| {
+                                                let _ = open::that(&target_url);
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.accent_foreground)
+                                                    .child(SharedString::from(label.clone())),
+                                            ),
+                                    ),
+                                );
+                            } else {
+                                body_view = body_view.child(
+                                    h_flex().child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("rich-link-{b_idx}")))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .gap(px(5.))
+                                            .items_center()
+                                            .rounded(theme.radius_sm)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.nav_hover))
+                                            .on_click(move |_, _, _| {
+                                                let _ = open::that(&target_url);
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme.accent)
+                                                    .child("↗"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.accent)
+                                                    .child(SharedString::from(label.clone())),
+                                            ),
+                                    ),
                                 );
                             }
-                            RichImageSource::Remote(url) => {
-                                if self.show_remote_images {
-                                    body_view = body_view.child(
-                                        div()
-                                            .py(px(4.))
-                                            .max_w(px(640.))
-                                            .rounded(theme.radius_md)
-                                            .overflow_hidden()
-                                            .child(
-                                                img(SharedUri::from(url.clone()))
-                                                    .max_w(px(640.))
-                                                    .max_h(px(420.))
-                                                    .object_fit(ObjectFit::Contain),
-                                            ),
-                                    );
+                        }
+                        RichBlock::Image {
+                            source,
+                            alt,
+                            width,
+                            height,
+                            href,
+                        } => {
+                            let render_sized_img = |el: Img| -> Img {
+                                let el = match width {
+                                    Some(w) => el.w(px(w.clamp(12., 640.))),
+                                    None => el.max_w(px(640.)),
+                                };
+                                match height {
+                                    Some(h) => el.h(px(h.clamp(12., 420.))),
+                                    None => el.max_h(px(420.)),
+                                }
+                                .object_fit(ObjectFit::Contain)
+                            };
+
+                            let wrap_clickable = |container: Stateful<Div>, href: &Option<String>| {
+                                if let Some(url) = href.clone() {
+                                    container
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(move |_, _, _| {
+                                            let _ = open::that(&url);
+                                        })
                                 } else {
-                                    let alt_label: SharedString = if alt.trim().is_empty() {
-                                        "Blocked external image".into()
-                                    } else {
-                                        format!("Image: {alt}").into()
-                                    };
-                                    body_view = body_view.child(
+                                    container
+                                }
+                            };
+
+                            match source {
+                                RichImageSource::Embedded(image) => {
+                                    let box_el = wrap_clickable(
                                         div()
-                                            .px(px(10.))
-                                            .py(px(6.))
+                                            .id(SharedString::from(format!("rich-img-{b_idx}")))
+                                            .py(px(2.))
                                             .rounded(theme.radius_sm)
-                                            .bg(theme.background)
-                                            .border_1()
-                                            .border_color(theme.hairline)
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_tertiary)
-                                            .child(alt_label),
+                                            .overflow_hidden()
+                                            .child(render_sized_img(img(image.clone()))),
+                                        href,
                                     );
+                                    body_view = body_view.child(h_flex().child(box_el));
+                                }
+                                RichImageSource::Remote(url) => {
+                                    if self.show_remote_images {
+                                        let box_el = wrap_clickable(
+                                            div()
+                                                .id(SharedString::from(format!("rich-img-{b_idx}")))
+                                                .py(px(2.))
+                                                .rounded(theme.radius_sm)
+                                                .overflow_hidden()
+                                                .child(render_sized_img(img(SharedUri::from(
+                                                    url.clone(),
+                                                )))),
+                                            href,
+                                        );
+                                        body_view = body_view.child(h_flex().child(box_el));
+                                    } else {
+                                        let alt_label: SharedString = if alt.trim().is_empty() {
+                                            "Blocked external image".into()
+                                        } else {
+                                            format!("Image: {alt}").into()
+                                        };
+                                        body_view = body_view.child(
+                                            div()
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .rounded(theme.radius_sm)
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.hairline)
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_tertiary)
+                                                .child(alt_label),
+                                        );
+                                    }
                                 }
                             }
-                        },
+                        }
                         RichBlock::Divider => {
                             body_view = body_view.child(
                                 div().w_full().h(px(1.)).my(px(4.)).bg(theme.hairline),
@@ -604,8 +659,13 @@ impl Render for EmailViewer {
                                     ),
                             ),
                     )
-                    // Message body
-                    .child(body_view)
+                    // Message body (constrained to a comfortable reading column)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(680.))
+                            .child(body_view),
+                    )
                     .with_animation(
                         viewer_anim_id,
                         Animation::new(std::time::Duration::from_millis(110))

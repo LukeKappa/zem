@@ -159,4 +159,27 @@ fn rich_email_html_and_cid_parsing() {
         .filter(|b| matches!(b, RichBlock::Paragraph { text } if text == "Check activity"))
         .count();
     assert_eq!(check_activity_paras, 0);
+
+    // Regression: Indeed-style hidden preheader + &shy; spam + linked icon image
+    let indeed_html = RichEmailPayload {
+        html: Some(
+            "<div style=\"display:none;max-height:0;overflow:hidden\">Preheader text &shy; &shy; &shy;</div>\
+             <p>Hi Luke&shy; Shane</p>\
+             <a href=\"https://cts.indeed.com/v1/super-long-tracking-url\"><img src=\"https://cdn.indeed.com/pencil.png\" width=\"16\" height=\"16\"></a>\
+             <a href=\"https://indeed.com/job\" style=\"background-color:#2557a7;border-radius:8px\">View job</a>".into(),
+        ),
+        text: None,
+        inline_images: vec![],
+    };
+    let indeed_doc = RichDocument::parse(&indeed_html.encode());
+    assert!(!indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text } if text.contains("Preheader") || text.contains("shy"))));
+    assert!(indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text } if text == "Hi Luke Shane")));
+    // Linked icon should attach href to the Image (16x16) and NOT emit a raw tracking URL Link
+    assert!(indeed_doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Image { width: Some(w), height: Some(h), href: Some(u), .. }
+            if (*w - 16.0).abs() < 0.1 && (*h - 16.0).abs() < 0.1 && u.contains("cts.indeed.com")
+    )));
+    assert!(!indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Link { url, .. } if url.contains("cts.indeed.com"))));
+    assert!(indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Link { label, is_button: true, .. } if label == "View job")));
 }
