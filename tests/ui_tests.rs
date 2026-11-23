@@ -139,7 +139,12 @@ fn rich_email_html_and_cid_parsing() {
     assert_eq!(doc.inline_image_count, 1);
     assert_eq!(doc.remote_image_count, 1);
     assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Heading { text, .. } if text == "Hello & Welcome")));
-    assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Link { url, .. } if url == "https://example.com")));
+    assert!(doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Paragraph { text, spans, .. }
+            if text == "Check this link"
+                && spans.iter().any(|s| s.link_url.as_deref() == Some("https://example.com") && &text[s.start..s.end] == "this link")
+    )));
     assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Image { source: RichImageSource::Embedded(_), .. })));
     assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Image { source: RichImageSource::Remote(_), .. })));
 
@@ -209,6 +214,33 @@ fn rich_email_html_and_cid_parsing() {
             children,
             ..
         } if matches!(children.first(), Some(RichBlock::Row { cells }) if cells.len() == 2)
+    )));
+
+    // Regression: Google Play-style <table align="center">, inline links in sentences, and fake bullet table rows
+    use zem::ui::rich_body::TextAlign;
+    let gplay_html = RichEmailPayload {
+        html: Some(
+            "<table align=\"center\" width=\"600\"><tr><td>\
+               <p>You can review the new terms <a href=\"https://play.google.com/terms\">here</a>. At a glance:</p>\
+               <table><tr><td>•</td><td><b>Applicable Terms:</b> Provided by <a href=\"https://play.google.com\">Google Play services</a>).</td></tr></table>\
+             </td></tr></table>".into(),
+        ),
+        text: None,
+        inline_images: vec![],
+    };
+    let gplay_doc = RichDocument::parse(&gplay_html.encode());
+    assert!(gplay_doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Paragraph { text, spans, align: TextAlign::Left, .. }
+            if text == "You can review the new terms here. At a glance:"
+                && spans.iter().any(|s| s.link_url.as_deref() == Some("https://play.google.com/terms") && &text[s.start..s.end] == "here")
+    )));
+    assert!(gplay_doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::ListItem { text, spans }
+            if text == "Applicable Terms: Provided by Google Play services)."
+                && spans.iter().any(|s| s.bold && &text[s.start..s.end] == "Applicable Terms:")
+                && spans.iter().any(|s| s.link_url.as_deref() == Some("https://play.google.com") && &text[s.start..s.end] == "Google Play services")
     )));
 }
 

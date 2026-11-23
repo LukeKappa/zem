@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::*;
 
-use super::rich_body::{RichBlock, RichDocument, RichImageSource, TextAlign};
+use super::rich_body::{InlineSpan, RichBlock, RichDocument, RichImageSource, TextAlign};
 use super::theme::Theme;
 use super::workspace::{
     Workspace, extract_email_address, sender_display_name, sender_initials,
@@ -533,6 +533,7 @@ fn render_rich_block(
         }
         RichBlock::Paragraph {
             text,
+            spans,
             align,
             bold,
             text_color,
@@ -543,7 +544,13 @@ fn render_rich_block(
                 .text_size(px(13.))
                 .line_height(px(20.))
                 .text_color(fg)
-                .child(SharedString::from(text.clone()));
+                .child(render_rich_text(
+                    text,
+                    spans,
+                    &format!("p-{id_prefix}"),
+                    theme,
+                    bg_lum,
+                ));
             if *bold {
                 el = el.font_weight(FontWeight::SEMIBOLD);
             }
@@ -564,18 +571,33 @@ fn render_rich_block(
             .text_color(pick_legible_text_color(None, bg_lum, theme.text_tertiary))
             .child(SharedString::from(text.clone()))
             .into_any_element(),
-        RichBlock::ListItem { text } => h_flex()
+        RichBlock::ListItem { text, spans } => h_flex()
+            .w_full()
             .gap(px(8.))
             .pl(px(8.))
             .items_start()
-            .child(div().text_size(px(13.)).text_color(theme.accent).child("•"))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(pick_legible_text_color(None, bg_lum, theme.accent))
+                    .child("•"),
+            )
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(pick_legible_text_color(None, bg_lum, theme.text_primary))
-                    .child(SharedString::from(text.clone())),
+                    .child(render_rich_text(
+                        text,
+                        spans,
+                        &format!("li-{id_prefix}"),
+                        theme,
+                        bg_lum,
+                    )),
             )
             .into_any_element(),
         RichBlock::CodeBlock { text } => div()
@@ -747,17 +769,29 @@ fn render_rich_block(
             }
         }
         RichBlock::Row { cells } => {
-            let mut row = h_flex().w_full().items_center().gap(px(12.));
+            let has_multiline_text = cells.iter().any(|c| {
+                c.iter().any(|b| match b {
+                    RichBlock::Paragraph { text, .. } | RichBlock::ListItem { text, .. } => {
+                        text.len() > 48
+                    }
+                    _ => false,
+                })
+            });
+            let mut row = if has_multiline_text {
+                h_flex().w_full().items_start().gap(px(10.))
+            } else {
+                h_flex().w_full().items_center().gap(px(10.))
+            };
             for (c_idx, cell_blocks) in cells.iter().enumerate() {
-                let is_icon_cell = cell_blocks.len() == 1
-                    && matches!(
-                        cell_blocks[0],
+                let is_narrow_cell = cell_blocks.len() == 1
+                    && match &cell_blocks[0] {
                         RichBlock::Image {
-                            width: Some(w),
-                            ..
-                        } if w <= 48.0
-                    );
-                let mut col = if is_icon_cell {
+                            width: Some(w), ..
+                        } => *w <= 48.0,
+                        RichBlock::Paragraph { text, .. } => text.chars().count() <= 4,
+                        _ => false,
+                    };
+                let mut col = if is_narrow_cell {
                     v_flex().flex_shrink_0().gap(px(4.))
                 } else {
                     v_flex().flex_1().min_w_0().gap(px(4.))
@@ -818,4 +852,68 @@ fn render_rich_block(
             .into_any_element(),
     }
 }
+
+/// Render a paragraph/list item with inline bold, italic, color, and clickable link spans
+/// using GPUI's native `StyledText` + `InteractiveText` so inline links flow seamlessly in-sentence.
+fn render_rich_text(
+    text: &str,
+    spans: &[InlineSpan],
+    id: &str,
+    theme: &Theme,
+    bg_lum: f32,
+) -> AnyElement {
+    if spans.is_empty() {
+        return SharedString::from(text.to_string()).into_any_element();
+    }
+
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let mut link_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut link_urls: Vec<String> = Vec::new();
+
+    for span in spans {
+        if span.start >= span.end
+            || span.end > text.len()
+            || !text.is_char_boundary(span.start)
+            || !text.is_char_boundary(span.end)
+        {
+            continue;
+        }
+        let mut hs = HighlightStyle::default();
+        if span.bold {
+            hs.font_weight = Some(FontWeight::SEMIBOLD);
+        }
+        if span.italic {
+            hs.font_style = Some(FontStyle::Italic);
+        }
+        if let Some(ref url) = span.link_url {
+            let link_color = pick_legible_text_color(span.color, bg_lum, theme.accent);
+            hs.color = Some(link_color);
+            hs.underline = Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(link_color),
+                wavy: false,
+            });
+            link_ranges.push(span.start..span.end);
+            link_urls.push(url.clone());
+        } else if let Some(c) = span.color {
+            let fg = pick_legible_text_color(Some(c), bg_lum, theme.text_primary);
+            hs.color = Some(fg);
+        }
+        highlights.push((span.start..span.end, hs));
+    }
+
+    let styled = StyledText::new(SharedString::from(text.to_string())).with_highlights(highlights);
+    if link_ranges.is_empty() {
+        styled.into_any_element()
+    } else {
+        InteractiveText::new(SharedString::from(id.to_string()), styled)
+            .on_click(link_ranges, move |ix, _, _| {
+                if let Some(url) = link_urls.get(ix) {
+                    let _ = open::that(url);
+                }
+            })
+            .into_any_element()
+    }
+}
+
 

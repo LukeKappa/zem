@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use gpui::{Image, ImageFormat};
 use ego_tree::NodeRef;
+use gpui::{Image, ImageFormat};
 use scraper::node::Element;
 use scraper::{Html, Node};
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,18 @@ pub struct InlineStyle {
     pub font_size: Option<f32>,
 }
 
+/// A styled / clickable byte range within a `Paragraph` or `ListItem` string.
+/// Ranges are guaranteed to be sorted, non-overlapping UTF-8 char boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub start: usize,
+    pub end: usize,
+    pub bold: bool,
+    pub italic: bool,
+    pub link_url: Option<String>,
+    pub color: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub enum RichBlock {
     Heading {
@@ -86,6 +98,7 @@ pub enum RichBlock {
     },
     Paragraph {
         text: String,
+        spans: Vec<InlineSpan>,
         align: TextAlign,
         bold: bool,
         text_color: Option<u32>,
@@ -95,6 +108,7 @@ pub enum RichBlock {
     },
     ListItem {
         text: String,
+        spans: Vec<InlineSpan>,
     },
     CodeBlock {
         text: String,
@@ -309,6 +323,7 @@ fn parse_plain_text_document(text: &str) -> RichDocument {
         if !cleaned.trim().is_empty() {
             out.push(RichBlock::Paragraph {
                 text: cleaned,
+                spans: Vec::new(),
                 align: TextAlign::Left,
                 bold: false,
                 text_color: None,
@@ -362,14 +377,138 @@ fn parse_plain_text_document(text: &str) -> RichDocument {
     }
 }
 
+/// Accumulates inline text + styled/clickable pieces (plain text, `<b>`, `<i>`, inline `<a>`)
+/// and normalizes whitespace while preserving exact UTF-8 byte ranges for `GPUI` `InteractiveText`.
+#[derive(Default)]
+struct InlineBuffer {
+    pieces: Vec<InlinePiece>,
+}
+
+struct InlinePiece {
+    text: String,
+    bold: bool,
+    italic: bool,
+    link_url: Option<String>,
+    color: Option<u32>,
+}
+
+impl InlineBuffer {
+    fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    fn push_plain(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.pieces.push(InlinePiece {
+            text: text.to_string(),
+            bold: false,
+            italic: false,
+            link_url: None,
+            color: None,
+        });
+    }
+
+    fn push_styled(
+        &mut self,
+        text: String,
+        bold: bool,
+        italic: bool,
+        link_url: Option<String>,
+        color: Option<u32>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.pieces.push(InlinePiece {
+            text,
+            bold,
+            italic,
+            link_url,
+            color,
+        });
+    }
+
+    fn finish(&mut self, in_pre: bool) -> (String, Vec<InlineSpan>) {
+        let pieces = std::mem::take(&mut self.pieces);
+        if pieces.is_empty() {
+            return (String::new(), Vec::new());
+        }
+
+        if in_pre {
+            let mut out = String::new();
+            for p in pieces {
+                out.push_str(&strip_invisible_chars(&p.text));
+            }
+            return (out.trim_end().to_string(), Vec::new());
+        }
+
+        let mut out = String::new();
+        let mut spans: Vec<InlineSpan> = Vec::new();
+        let mut prev_space = true;
+
+        for p in pieces {
+            let cleaned = strip_invisible_chars(&p.text);
+            let is_styled = p.bold || p.italic || p.link_url.is_some() || p.color.is_some();
+            let mut span_start: Option<usize> = None;
+            let mut span_end: usize = 0;
+
+            for ch in cleaned.chars() {
+                if ch.is_whitespace() {
+                    if !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                } else {
+                    if span_start.is_none() {
+                        span_start = Some(out.len());
+                    }
+                    out.push(ch);
+                    span_end = out.len();
+                    prev_space = false;
+                }
+            }
+
+            if is_styled {
+                if let Some(start) = span_start {
+                    if span_end > start {
+                        spans.push(InlineSpan {
+                            start,
+                            end: span_end,
+                            bold: p.bold,
+                            italic: p.italic,
+                            link_url: p.link_url,
+                            color: p.color,
+                        });
+                    }
+                }
+            }
+        }
+
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        let final_len = out.len();
+        spans.retain_mut(|s| {
+            if s.end > final_len {
+                s.end = final_len;
+            }
+            s.start < s.end
+        });
+
+        (out, spans)
+    }
+}
+
 /// HTML5 DOM -> `RichDocument` walker powered by `scraper` (`html5ever`).
 ///
 /// - Spec-compliant HTML5 parsing & entity decoding (handles malformed tags, comments, `<style>`/`<script>`/`<head>`).
 /// - Skips hidden preheader subtrees (`display:none`, `visibility:hidden`, `opacity:0`, `max-height:0`, `font-size:0`, `mso-hide:all`, `hidden`, `aria-hidden="true"`).
 /// - Strips invisible soft-hyphen / zero-width preheader padding (`&shy;`, `&zwnj;`, etc.).
+/// - Keeps inline `<a>`, `<b>`, `<i>` flowing seamlessly inside paragraphs via `InlineSpan`.
+/// - Converts fake bullet tables (`<tr><td>•</td><td>...</td></tr>`) into clean `RichBlock::ListItem`.
 /// - Honors inline styles (`background-color`, `color`, `border`, `border-radius`, `text-align`, `font-weight`, `width`, `height`).
-/// - Renders compact multi-cell table rows (`<tr>` with 2–4 `<td>` cells) horizontally via `RichBlock::Row`.
-/// - Preserves styled container cards (`RichBlock::Card`) and colored CTA buttons (`RichBlock::Link`).
 fn parse_html_to_document(
     html: &str,
     cid_map: &HashMap<String, Arc<Image>>,
@@ -443,7 +582,7 @@ fn walk_children(
     state: InheritedState,
     out: &mut Vec<RichBlock>,
 ) {
-    let mut inline_text = String::new();
+    let mut inline_buf = InlineBuffer::default();
 
     for child in parent.children() {
         if ctx.truncated {
@@ -451,7 +590,7 @@ fn walk_children(
         }
         match child.value() {
             Node::Text(t) => {
-                inline_text.push_str(t);
+                inline_buf.push_plain(t);
             }
             Node::Element(el) => {
                 let tag = el.name().to_ascii_lowercase();
@@ -467,33 +606,43 @@ fn walk_children(
 
                 match tag.as_str() {
                     "br" => {
-                        inline_text.push('\n');
+                        if state.in_pre {
+                            inline_buf.push_plain("\n");
+                        } else {
+                            flush_inline_buf(&mut inline_buf, state, ctx, out);
+                        }
                     }
                     "hr" => {
-                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        flush_inline_buf(&mut inline_buf, state, ctx, out);
                         if ctx.take_budget() {
                             out.push(RichBlock::Divider);
                         }
                     }
                     "b" | "strong" => {
-                        let bold_text = collect_plain_text(child);
-                        if !bold_text.is_empty() {
-                            // If this is the only text in a block, flush as bold paragraph; otherwise append inline
-                            if inline_text.trim().is_empty() && has_no_other_text_siblings(child) {
-                                let mut bold_state = state;
-                                bold_state.bold = true;
-                                let mut buf = bold_text;
-                                flush_inline_text(&mut buf, bold_state, ctx, out);
-                            } else {
-                                inline_text.push_str(&bold_text);
-                            }
+                        if contains_rich_descendant(child) {
+                            let mut next = state;
+                            next.bold = true;
+                            flush_inline_buf(&mut inline_buf, state, ctx, out);
+                            walk_children(child, ctx, next, out);
+                        } else {
+                            let bold_text = collect_plain_text(child);
+                            let st = parse_element_style(el);
+                            inline_buf.push_styled(bold_text, true, false, None, st.text_color);
                         }
                     }
-                    "span" | "em" | "i" | "u" | "small" | "mark" | "font" | "label" | "sup"
-                    | "sub" | "code" => {
-                        // Inline formatting wrappers: if they contain links/images/blocks, recurse; otherwise append text
+                    "em" | "i" => {
                         if contains_rich_descendant(child) {
-                            flush_inline_text(&mut inline_text, state, ctx, out);
+                            flush_inline_buf(&mut inline_buf, state, ctx, out);
+                            walk_children(child, ctx, state, out);
+                        } else {
+                            let em_text = collect_plain_text(child);
+                            let st = parse_element_style(el);
+                            inline_buf.push_styled(em_text, state.bold, true, None, st.text_color);
+                        }
+                    }
+                    "span" | "u" | "small" | "mark" | "font" | "label" | "sup" | "sub" | "code" => {
+                        if contains_rich_descendant(child) {
+                            flush_inline_buf(&mut inline_buf, state, ctx, out);
                             let child_style = parse_element_style(el);
                             let mut next = state;
                             if child_style.bold {
@@ -504,14 +653,16 @@ fn walk_children(
                             }
                             walk_children(child, ctx, next, out);
                         } else {
-                            inline_text.push_str(&collect_plain_text(child));
+                            let st = parse_element_style(el);
+                            let txt = collect_plain_text(child);
+                            inline_buf.push_styled(txt, st.bold, false, None, st.text_color);
                         }
                     }
                     "a" => {
-                        handle_anchor(child, el, &mut inline_text, state, ctx, out);
+                        handle_anchor(child, el, &mut inline_buf, state, ctx, out);
                     }
                     "img" => {
-                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        flush_inline_buf(&mut inline_buf, state, ctx, out);
                         if let Some(block) = build_image_block(el, None, state.align, ctx) {
                             if ctx.take_budget() {
                                 out.push(block);
@@ -519,7 +670,7 @@ fn walk_children(
                         }
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        flush_inline_buf(&mut inline_buf, state, ctx, out);
                         let lvl = tag[1..].parse::<u8>().unwrap_or(2);
                         let style = parse_element_style(el);
                         let mut next = state;
@@ -533,30 +684,30 @@ fn walk_children(
                         walk_children(child, ctx, next, out);
                     }
                     "blockquote" => {
-                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        flush_inline_buf(&mut inline_buf, state, ctx, out);
                         let mut next = state;
                         next.quote_depth += 1;
                         walk_children(child, ctx, next, out);
                     }
                     "li" => {
-                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        flush_inline_buf(&mut inline_buf, state, ctx, out);
                         let mut next = state;
                         next.in_list_item = true;
                         walk_children(child, ctx, next, out);
                     }
                     "pre" => {
-                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        flush_inline_buf(&mut inline_buf, state, ctx, out);
                         let mut next = state;
                         next.in_pre = true;
                         walk_children(child, ctx, next, out);
                     }
                     "tr" => {
-                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        flush_inline_buf(&mut inline_buf, state, ctx, out);
                         handle_table_row(child, state, ctx, out);
                     }
                     "table" | "div" | "section" | "article" | "header" | "footer" | "td" | "th"
                     | "p" | "center" | "ul" | "ol" | "tbody" | "thead" | "tfoot" => {
-                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        flush_inline_buf(&mut inline_buf, state, ctx, out);
                         let style = parse_element_style(el);
                         let mut next = state;
                         if tag == "center" {
@@ -584,7 +735,13 @@ fn walk_children(
                             walk_children(child, ctx, card_state, &mut card_children);
                             if !card_children.is_empty() {
                                 if card_children.len() == 1
-                                    && matches!(card_children[0], RichBlock::Link { is_button: true, .. })
+                                    && matches!(
+                                        card_children[0],
+                                        RichBlock::Link {
+                                            is_button: true,
+                                            ..
+                                        }
+                                    )
                                 {
                                     // Don't double-wrap a single CTA button table cell in a card
                                     out.extend(card_children);
@@ -610,13 +767,13 @@ fn walk_children(
         }
     }
 
-    flush_inline_text(&mut inline_text, state, ctx, out);
+    flush_inline_buf(&mut inline_buf, state, ctx, out);
 }
 
 fn handle_anchor(
     node: NodeRef<'_, Node>,
     el: &Element,
-    inline_text: &mut String,
+    inline_buf: &mut InlineBuffer,
     state: InheritedState,
     ctx: &mut WalkContext<'_>,
     out: &mut Vec<RichBlock>,
@@ -624,11 +781,12 @@ fn handle_anchor(
     let href = el
         .attr("href")
         .map(str::trim)
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:"))
+        .filter(|u| {
+            u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")
+        })
         .map(str::to_string);
 
     let Some(url) = href else {
-        // Non-http anchor (e.g. #anchor): just walk children normally
         walk_children(node, ctx, state, out);
         return;
     };
@@ -646,7 +804,7 @@ fn handle_anchor(
     let cleaned_label = collapse_whitespace(&strip_invisible_chars(&raw_label));
 
     if !imgs.is_empty() {
-        flush_inline_text(inline_text, state, ctx, out);
+        flush_inline_buf(inline_buf, state, ctx, out);
         let mut emitted_img = false;
         for img_el in imgs {
             if let Some(block) = build_image_block(img_el, Some(url.clone()), state.align, ctx) {
@@ -664,13 +822,29 @@ fn handle_anchor(
 
     let style = parse_element_style(el);
     let is_button = looks_like_cta_button(el, &style);
+
+    // Keep non-button links inline when they sit alongside surrounding text in the same paragraph/cell
+    if !is_button
+        && !cleaned_label.is_empty()
+        && (!inline_buf.is_empty() || has_text_or_inline_siblings(node))
+    {
+        inline_buf.push_styled(
+            cleaned_label,
+            style.bold || state.bold,
+            false,
+            Some(url),
+            style.text_color,
+        );
+        return;
+    }
+
     let label = if cleaned_label.is_empty() {
         shorten_url_display(&url)
     } else {
         cleaned_label
     };
 
-    flush_inline_text(inline_text, state, ctx, out);
+    flush_inline_buf(inline_buf, state, ctx, out);
     if ctx.take_budget() {
         out.push(RichBlock::Link {
             label,
@@ -687,9 +861,10 @@ fn handle_anchor(
     }
 }
 
-/// Handle a `<tr>`: if it has 2–4 compact non-empty `<td>`/`<th>` cells (like icon + text,
-/// key + value, or side-by-side buttons), group them into a horizontal `RichBlock::Row`.
-/// Single-cell rows unwrap transparently; large/complex rows stack vertically.
+/// Handle a `<tr>`:
+/// - Single-cell rows unwrap transparently.
+/// - Fake bullet tables (`<tr><td>•</td><td>text...</td></tr>`) become clean `RichBlock::ListItem`s.
+/// - Compact 2–4 column rows become horizontal `RichBlock::Row`.
 fn handle_table_row(
     tr_node: NodeRef<'_, Node>,
     state: InheritedState,
@@ -748,6 +923,23 @@ fn handle_table_row(
         return;
     }
 
+    // Detect HTML email fake bullet rows: <tr><td>•</td><td>Paragraph...</td></tr>
+    if rendered_cells.len() == 2 && is_bullet_marker_cell(&rendered_cells[0]) {
+        let mut content_cells = rendered_cells.into_iter().nth(1).unwrap();
+        for (idx, blk) in content_cells.drain(..).enumerate() {
+            if idx == 0 {
+                if let RichBlock::Paragraph { text, spans, .. } = blk {
+                    if ctx.take_budget() {
+                        out.push(RichBlock::ListItem { text, spans });
+                    }
+                    continue;
+                }
+            }
+            out.push(blk);
+        }
+        return;
+    }
+
     // Keep horizontal layout for compact 2–4 column rows (no nested Cards/Rows inside)
     let is_compact = rendered_cells.len() <= 4
         && rendered_cells.iter().all(|c| {
@@ -767,6 +959,18 @@ fn handle_table_row(
         for cell in rendered_cells {
             out.extend(cell);
         }
+    }
+}
+
+fn is_bullet_marker_cell(blocks: &[RichBlock]) -> bool {
+    if blocks.len() != 1 {
+        return false;
+    }
+    if let RichBlock::Paragraph { text, .. } = &blocks[0] {
+        let t = text.trim();
+        matches!(t, "•" | "·" | "▪" | "◦" | "‣" | "-" | "*" | "–" | "—")
+    } else {
+        false
     }
 }
 
@@ -818,8 +1022,8 @@ fn build_image_block(
     })
 }
 
-fn flush_inline_text(
-    buf: &mut String,
+fn flush_inline_buf(
+    buf: &mut InlineBuffer,
     state: InheritedState,
     ctx: &mut WalkContext<'_>,
     out: &mut Vec<RichBlock>,
@@ -827,13 +1031,7 @@ fn flush_inline_text(
     if buf.is_empty() {
         return;
     }
-    let stripped = strip_invisible_chars(buf);
-    buf.clear();
-    let content = if state.in_pre {
-        stripped.trim_end().to_string()
-    } else {
-        collapse_whitespace(&stripped)
-    };
+    let (content, spans) = buf.finish(state.in_pre);
     if content.is_empty() {
         return;
     }
@@ -853,10 +1051,14 @@ fn flush_inline_text(
     } else if state.quote_depth > 0 {
         out.push(RichBlock::Quote { text: content });
     } else if state.in_list_item {
-        out.push(RichBlock::ListItem { text: content });
+        out.push(RichBlock::ListItem {
+            text: content,
+            spans,
+        });
     } else {
         out.push(RichBlock::Paragraph {
             text: content,
+            spans,
             align: state.align,
             bold: state.bold,
             text_color: state.text_color,
@@ -869,7 +1071,6 @@ fn collect_plain_text(node: NodeRef<'_, Node>) -> String {
     for desc in node.descendants() {
         match desc.value() {
             Node::Text(t) => {
-                // Skip text inside hidden ancestors
                 let hidden = desc.ancestors().any(|a| match a.value() {
                     Node::Element(el) => {
                         matches!(
@@ -917,16 +1118,21 @@ fn contains_rich_descendant(node: NodeRef<'_, Node>) -> bool {
     })
 }
 
-fn has_no_other_text_siblings(node: NodeRef<'_, Node>) -> bool {
+/// True if `node` has any non-whitespace text or inline element sibling (e.g. `<a>` inside a sentence).
+fn has_text_or_inline_siblings(node: NodeRef<'_, Node>) -> bool {
     let Some(parent) = node.parent() else {
-        return true;
+        return false;
     };
-    parent.children().all(|sib| {
+    parent.children().any(|sib| {
         if sib.id() == node.id() {
-            return true;
+            return false;
         }
         match sib.value() {
-            Node::Text(t) => strip_invisible_chars(t).trim().is_empty(),
+            Node::Text(t) => !strip_invisible_chars(t).trim().is_empty(),
+            Node::Element(el) => matches!(
+                el.name().to_ascii_lowercase().as_str(),
+                "span" | "b" | "strong" | "em" | "i" | "u" | "small" | "font" | "code"
+            ),
             _ => false,
         }
     })
@@ -966,6 +1172,8 @@ fn is_hidden_element(el: &Element) -> bool {
 }
 
 /// Parse inline `style="..."` and legacy HTML attributes (`bgcolor`, `align`, `color`).
+/// Note: `<table align="center">` centers the table container on the page, NOT its inner text,
+/// so `align` on `<table>` is intentionally not inherited as text alignment.
 fn parse_element_style(el: &Element) -> InlineStyle {
     let mut st = InlineStyle::default();
 
@@ -975,8 +1183,10 @@ fn parse_element_style(el: &Element) -> InlineStyle {
     if let Some(color) = el.attr("color") {
         st.text_color = parse_css_color(color);
     }
-    if let Some(align) = el.attr("align") {
-        st.align = parse_text_align(align);
+    if !el.name().eq_ignore_ascii_case("table") {
+        if let Some(align) = el.attr("align") {
+            st.align = parse_text_align(align);
+        }
     }
 
     if let Some(style) = el.attr("style") {
@@ -985,10 +1195,7 @@ fn parse_element_style(el: &Element) -> InlineStyle {
                 continue;
             };
             let k = raw_k.trim().to_ascii_lowercase();
-            let v = raw_v
-                .trim()
-                .trim_end_matches("!important")
-                .trim();
+            let v = raw_v.trim().trim_end_matches("!important").trim();
 
             match k.as_str() {
                 "background-color" => {
@@ -997,7 +1204,6 @@ fn parse_element_style(el: &Element) -> InlineStyle {
                     }
                 }
                 "background" => {
-                    // Pick first color token in shorthand e.g. "#2557a7 none"
                     for tok in v.split_whitespace() {
                         if let Some(c) = parse_css_color(tok) {
                             st.bg_color = Some(c);
@@ -1040,10 +1246,7 @@ fn parse_element_style(el: &Element) -> InlineStyle {
                     let lower = v.to_ascii_lowercase();
                     if lower == "bold"
                         || lower == "bolder"
-                        || lower
-                            .parse::<u32>()
-                            .map(|w| w >= 600)
-                            .unwrap_or(false)
+                        || lower.parse::<u32>().map(|w| w >= 600).unwrap_or(false)
                     {
                         st.bold = true;
                     }
@@ -1117,7 +1320,6 @@ pub fn parse_css_color(raw: &str) -> Option<u32> {
 
 /// True if a container background color is a non-white / non-black shaded panel (or subtle card tint).
 fn is_distinct_card_bg(rgb: u32) -> bool {
-    // Ignore pure white (#ffffff) and pure black (#000000) wrapper tables
     rgb != 0xFFFFFF && rgb != 0x000000
 }
 
@@ -1263,7 +1465,7 @@ fn flatten_blocks_to_plain(blocks: &[RichBlock], out: &mut String) {
                 out.push_str("> ");
                 out.push_str(text);
             }
-            RichBlock::ListItem { text } => {
+            RichBlock::ListItem { text, .. } => {
                 if !out.is_empty() {
                     out.push('\n');
                 }
