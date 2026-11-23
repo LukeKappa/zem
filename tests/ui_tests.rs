@@ -152,28 +152,28 @@ fn rich_email_html_and_cid_parsing() {
         inline_images: vec![],
     };
     let google_doc = RichDocument::parse(&google_html.encode());
-    assert!(!google_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text } if text.contains(".awl") || text.contains(".abml"))));
+    assert!(!google_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text, .. } if text.contains(".awl") || text.contains(".abml"))));
     let check_activity_paras = google_doc
         .blocks
         .iter()
-        .filter(|b| matches!(b, RichBlock::Paragraph { text } if text == "Check activity"))
+        .filter(|b| matches!(b, RichBlock::Paragraph { text, .. } if text == "Check activity"))
         .count();
     assert_eq!(check_activity_paras, 0);
 
-    // Regression: Indeed-style hidden preheader + &shy; spam + linked icon image
+    // Regression: Indeed-style hidden preheader + &shy; spam + linked icon image + colored CTA button
     let indeed_html = RichEmailPayload {
         html: Some(
             "<div style=\"display:none;max-height:0;overflow:hidden\">Preheader text &shy; &shy; &shy;</div>\
              <p>Hi Luke&shy; Shane</p>\
              <a href=\"https://cts.indeed.com/v1/super-long-tracking-url\"><img src=\"https://cdn.indeed.com/pencil.png\" width=\"16\" height=\"16\"></a>\
-             <a href=\"https://indeed.com/job\" style=\"background-color:#2557a7;border-radius:8px\">View job</a>".into(),
+             <a href=\"https://indeed.com/job\" style=\"background-color:#2557a7;color:#ffffff;border-radius:8px\">View job</a>".into(),
         ),
         text: None,
         inline_images: vec![],
     };
     let indeed_doc = RichDocument::parse(&indeed_html.encode());
-    assert!(!indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text } if text.contains("Preheader") || text.contains("shy"))));
-    assert!(indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text } if text == "Hi Luke Shane")));
+    assert!(!indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text, .. } if text.contains("Preheader") || text.contains("shy"))));
+    assert!(indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text, .. } if text == "Hi Luke Shane")));
     // Linked icon should attach href to the Image (16x16) and NOT emit a raw tracking URL Link
     assert!(indeed_doc.blocks.iter().any(|b| matches!(
         b,
@@ -181,5 +181,45 @@ fn rich_email_html_and_cid_parsing() {
             if (*w - 16.0).abs() < 0.1 && (*h - 16.0).abs() < 0.1 && u.contains("cts.indeed.com")
     )));
     assert!(!indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Link { url, .. } if url.contains("cts.indeed.com"))));
-    assert!(indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Link { label, is_button: true, .. } if label == "View job")));
+    assert!(indeed_doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Link { label, is_button: true, bg_color: Some(0x2557A7), text_color: Some(0xFFFFFF), .. }
+            if label == "View job"
+    )));
+
+    // Compact table row -> RichBlock::Row, and bordered/shaded div -> RichBlock::Card
+    let layout_html = RichEmailPayload {
+        html: Some(
+            "<div style=\"border:1px solid #d4d2d0;background-color:#f3f2f1;border-radius:10px\">\
+               <table><tr>\
+                 <td><img src=\"https://cdn.example.com/icon.png\" width=\"20\" height=\"20\"></td>\
+                 <td><p>Software Engineer</p></td>\
+               </tr></table>\
+             </div>".into(),
+        ),
+        text: None,
+        inline_images: vec![],
+    };
+    let layout_doc = RichDocument::parse(&layout_html.encode());
+    assert!(layout_doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Card {
+            bg_color: Some(0xF3F2F1),
+            border_color: Some(0xD4D2D0),
+            children,
+            ..
+        } if matches!(children.first(), Some(RichBlock::Row { cells }) if cells.len() == 2)
+    )));
 }
+
+#[test]
+fn css_color_parsing() {
+    use zem::ui::rich_body::parse_css_color;
+
+    assert_eq!(parse_css_color("#2557a7"), Some(0x2557A7));
+    assert_eq!(parse_css_color("#fff"), Some(0xFFFFFF));
+    assert_eq!(parse_css_color("rgb(37, 87, 167)"), Some(0x2557A7));
+    assert_eq!(parse_css_color("rgba(0, 0, 0, 0)"), None);
+    assert_eq!(parse_css_color("transparent"), None);
+}
+

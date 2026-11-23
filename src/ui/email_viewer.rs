@@ -1,7 +1,8 @@
 use gpui::prelude::*;
 use gpui::*;
 
-use super::rich_body::{RichBlock, RichDocument, RichImageSource};
+use super::rich_body::{RichBlock, RichDocument, RichImageSource, TextAlign};
+use super::theme::Theme;
 use super::workspace::{
     Workspace, extract_email_address, sender_display_name, sender_initials,
 };
@@ -182,231 +183,15 @@ impl Render for EmailViewer {
                         .child("(empty message)"),
                 );
             } else {
+                let surface_lum = theme.surface.l;
                 for (b_idx, block) in doc.blocks.iter().enumerate() {
-                    match block {
-                        RichBlock::Heading { level, text } => {
-                            let size = match level {
-                                1 => px(18.),
-                                2 => px(16.),
-                                3 => px(14.5),
-                                _ => px(13.5),
-                            };
-                            body_view = body_view.child(
-                                div()
-                                    .pt(px(4.))
-                                    .text_size(size)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(SharedString::from(text.clone())),
-                            );
-                        }
-                        RichBlock::Paragraph { text } => {
-                            body_view = body_view.child(
-                                div()
-                                    .text_size(px(13.))
-                                    .line_height(px(20.))
-                                    .text_color(theme.text_primary)
-                                    .child(SharedString::from(text.clone())),
-                            );
-                        }
-                        RichBlock::Quote { text } => {
-                            body_view = body_view.child(
-                                div()
-                                    .pl(px(12.))
-                                    .py(px(4.))
-                                    .border_l_2()
-                                    .border_color(theme.accent)
-                                    .text_size(px(12.5))
-                                    .line_height(px(19.))
-                                    .text_color(theme.text_tertiary)
-                                    .child(SharedString::from(text.clone())),
-                            );
-                        }
-                        RichBlock::ListItem { text } => {
-                            body_view = body_view.child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .pl(px(8.))
-                                    .items_start()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(theme.accent)
-                                            .child("•"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_size(px(13.))
-                                            .line_height(px(20.))
-                                            .text_color(theme.text_primary)
-                                            .child(SharedString::from(text.clone())),
-                                    ),
-                            );
-                        }
-                        RichBlock::CodeBlock { text } => {
-                            body_view = body_view.child(
-                                div()
-                                    .p(px(10.))
-                                    .rounded(theme.radius_md)
-                                    .bg(theme.background)
-                                    .border_1()
-                                    .border_color(theme.hairline)
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
-                                    .text_color(theme.text_secondary)
-                                    .child(SharedString::from(text.clone())),
-                            );
-                        }
-                        RichBlock::Link {
-                            label,
-                            url,
-                            is_button,
-                        } => {
-                            let target_url = url.clone();
-                            if *is_button {
-                                body_view = body_view.child(
-                                    h_flex().pt(px(2.)).child(
-                                        h_flex()
-                                            .id(SharedString::from(format!("rich-link-{b_idx}")))
-                                            .h(px(32.))
-                                            .px(px(14.))
-                                            .gap(px(6.))
-                                            .items_center()
-                                            .rounded(theme.radius_md)
-                                            .bg(theme.accent)
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.9))
-                                            .on_click(move |_, _, _| {
-                                                let _ = open::that(&target_url);
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme.accent_foreground)
-                                                    .child(SharedString::from(label.clone())),
-                                            ),
-                                    ),
-                                );
-                            } else {
-                                body_view = body_view.child(
-                                    h_flex().child(
-                                        h_flex()
-                                            .id(SharedString::from(format!("rich-link-{b_idx}")))
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .gap(px(5.))
-                                            .items_center()
-                                            .rounded(theme.radius_sm)
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(theme.nav_hover))
-                                            .on_click(move |_, _, _| {
-                                                let _ = open::that(&target_url);
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme.accent)
-                                                    .child("↗"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(theme.accent)
-                                                    .child(SharedString::from(label.clone())),
-                                            ),
-                                    ),
-                                );
-                            }
-                        }
-                        RichBlock::Image {
-                            source,
-                            alt,
-                            width,
-                            height,
-                            href,
-                        } => {
-                            let render_sized_img = |el: Img| -> Img {
-                                let el = match width {
-                                    Some(w) => el.w(px(w.clamp(12., 640.))),
-                                    None => el.max_w(px(640.)),
-                                };
-                                match height {
-                                    Some(h) => el.h(px(h.clamp(12., 420.))),
-                                    None => el.max_h(px(420.)),
-                                }
-                                .object_fit(ObjectFit::Contain)
-                            };
-
-                            let wrap_clickable = |container: Stateful<Div>, href: &Option<String>| {
-                                if let Some(url) = href.clone() {
-                                    container
-                                        .cursor_pointer()
-                                        .hover(|s| s.opacity(0.85))
-                                        .on_click(move |_, _, _| {
-                                            let _ = open::that(&url);
-                                        })
-                                } else {
-                                    container
-                                }
-                            };
-
-                            match source {
-                                RichImageSource::Embedded(image) => {
-                                    let box_el = wrap_clickable(
-                                        div()
-                                            .id(SharedString::from(format!("rich-img-{b_idx}")))
-                                            .py(px(2.))
-                                            .rounded(theme.radius_sm)
-                                            .overflow_hidden()
-                                            .child(render_sized_img(img(image.clone()))),
-                                        href,
-                                    );
-                                    body_view = body_view.child(h_flex().child(box_el));
-                                }
-                                RichImageSource::Remote(url) => {
-                                    if self.show_remote_images {
-                                        let box_el = wrap_clickable(
-                                            div()
-                                                .id(SharedString::from(format!("rich-img-{b_idx}")))
-                                                .py(px(2.))
-                                                .rounded(theme.radius_sm)
-                                                .overflow_hidden()
-                                                .child(render_sized_img(img(SharedUri::from(
-                                                    url.clone(),
-                                                )))),
-                                            href,
-                                        );
-                                        body_view = body_view.child(h_flex().child(box_el));
-                                    } else {
-                                        let alt_label: SharedString = if alt.trim().is_empty() {
-                                            "Blocked external image".into()
-                                        } else {
-                                            format!("Image: {alt}").into()
-                                        };
-                                        body_view = body_view.child(
-                                            div()
-                                                .px(px(10.))
-                                                .py(px(6.))
-                                                .rounded(theme.radius_sm)
-                                                .bg(theme.background)
-                                                .border_1()
-                                                .border_color(theme.hairline)
-                                                .text_size(px(11.5))
-                                                .text_color(theme.text_tertiary)
-                                                .child(alt_label),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        RichBlock::Divider => {
-                            body_view = body_view.child(
-                                div().w_full().h(px(1.)).my(px(4.)).bg(theme.hairline),
-                            );
-                        }
-                    }
+                    body_view = body_view.child(render_rich_block(
+                        block,
+                        &format!("b{b_idx}"),
+                        &theme,
+                        self.show_remote_images,
+                        surface_lum,
+                    ));
                 }
 
                 if doc.truncated {
@@ -676,3 +461,361 @@ impl Render for EmailViewer {
             .into_any_element()
     }
 }
+
+fn rgb_luminance(hex: u32) -> f32 {
+    let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
+    let b = (hex & 0xFF) as f32 / 255.0;
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Choose a legible text color against `bg_lum` (0.0 dark .. 1.0 light).
+/// Applies the email's inline `text_color` only when it has clear contrast against the background.
+fn pick_legible_text_color(email_color: Option<u32>, bg_lum: f32, default_fg: Hsla) -> Hsla {
+    if let Some(c) = email_color {
+        let fg_lum = rgb_luminance(c);
+        if (fg_lum - bg_lum).abs() >= 0.28 {
+            return rgb(c).into();
+        }
+    }
+    // If we are inside a light email card on a dark theme (or vice versa), ensure high-contrast fallback
+    if bg_lum > 0.62 && default_fg.l > 0.55 {
+        rgb(0x1F2328).into()
+    } else if bg_lum < 0.35 && default_fg.l < 0.45 {
+        rgb(0xF0F2F5).into()
+    } else {
+        default_fg
+    }
+}
+
+fn align_h_flex(align: TextAlign) -> Div {
+    match align {
+        TextAlign::Left => h_flex().w_full().justify_start(),
+        TextAlign::Center => h_flex().w_full().justify_center(),
+        TextAlign::Right => h_flex().w_full().justify_end(),
+    }
+}
+
+fn render_rich_block(
+    block: &RichBlock,
+    id_prefix: &str,
+    theme: &Theme,
+    show_remote_images: bool,
+    bg_lum: f32,
+) -> AnyElement {
+    match block {
+        RichBlock::Heading {
+            level,
+            text,
+            align,
+            text_color,
+        } => {
+            let size = match level {
+                1 => px(18.),
+                2 => px(16.),
+                3 => px(14.5),
+                _ => px(13.5),
+            };
+            let fg = pick_legible_text_color(*text_color, bg_lum, theme.text_primary);
+            let mut el = div()
+                .w_full()
+                .pt(px(4.))
+                .text_size(size)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(SharedString::from(text.clone()));
+            if *align == TextAlign::Center {
+                el = el.text_center();
+            } else if *align == TextAlign::Right {
+                el = el.text_right();
+            }
+            el.into_any_element()
+        }
+        RichBlock::Paragraph {
+            text,
+            align,
+            bold,
+            text_color,
+        } => {
+            let fg = pick_legible_text_color(*text_color, bg_lum, theme.text_primary);
+            let mut el = div()
+                .w_full()
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .text_color(fg)
+                .child(SharedString::from(text.clone()));
+            if *bold {
+                el = el.font_weight(FontWeight::SEMIBOLD);
+            }
+            if *align == TextAlign::Center {
+                el = el.text_center();
+            } else if *align == TextAlign::Right {
+                el = el.text_right();
+            }
+            el.into_any_element()
+        }
+        RichBlock::Quote { text } => div()
+            .pl(px(12.))
+            .py(px(4.))
+            .border_l_2()
+            .border_color(theme.accent)
+            .text_size(px(12.5))
+            .line_height(px(19.))
+            .text_color(pick_legible_text_color(None, bg_lum, theme.text_tertiary))
+            .child(SharedString::from(text.clone()))
+            .into_any_element(),
+        RichBlock::ListItem { text } => h_flex()
+            .gap(px(8.))
+            .pl(px(8.))
+            .items_start()
+            .child(div().text_size(px(13.)).text_color(theme.accent).child("•"))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(pick_legible_text_color(None, bg_lum, theme.text_primary))
+                    .child(SharedString::from(text.clone())),
+            )
+            .into_any_element(),
+        RichBlock::CodeBlock { text } => div()
+            .p(px(10.))
+            .rounded(theme.radius_md)
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.hairline)
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(theme.text_secondary)
+            .child(SharedString::from(text.clone()))
+            .into_any_element(),
+        RichBlock::Link {
+            label,
+            url,
+            is_button,
+            bg_color,
+            text_color,
+            align,
+        } => {
+            let target_url = url.clone();
+            if *is_button {
+                let (btn_bg, btn_fg): (Hsla, Hsla) = if let Some(bg_hex) = bg_color {
+                    let b_lum = rgb_luminance(*bg_hex);
+                    let fg = pick_legible_text_color(
+                        *text_color,
+                        b_lum,
+                        if b_lum > 0.55 {
+                            rgb(0x1F2328).into()
+                        } else {
+                            rgb(0xFFFFFF).into()
+                        },
+                    );
+                    (rgb(*bg_hex).into(), fg)
+                } else {
+                    (theme.accent, theme.accent_foreground)
+                };
+                align_h_flex(*align)
+                    .pt(px(2.))
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("rich-link-{id_prefix}")))
+                            .h(px(32.))
+                            .px(px(14.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(theme.radius_md)
+                            .bg(btn_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(move |_, _, _| {
+                                let _ = open::that(&target_url);
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(btn_fg)
+                                    .child(SharedString::from(label.clone())),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                let link_fg = pick_legible_text_color(*text_color, bg_lum, theme.accent);
+                let hover_bg = theme.nav_hover;
+                align_h_flex(*align)
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("rich-link-{id_prefix}")))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .gap(px(5.))
+                            .items_center()
+                            .rounded(theme.radius_sm)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_, _, _| {
+                                let _ = open::that(&target_url);
+                            })
+                            .child(div().text_size(px(11.)).text_color(link_fg).child("↗"))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(link_fg)
+                                    .child(SharedString::from(label.clone())),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+        RichBlock::Image {
+            source,
+            alt,
+            width,
+            height,
+            href,
+            align,
+        } => {
+            let render_sized_img = |el: Img| -> Img {
+                let el = match width {
+                    Some(w) => el.w(px(w.clamp(12., 640.))),
+                    None => el.max_w(px(640.)),
+                };
+                match height {
+                    Some(h) => el.h(px(h.clamp(12., 420.))),
+                    None => el.max_h(px(420.)),
+                }
+                .object_fit(ObjectFit::Contain)
+            };
+
+            let wrap_clickable = |container: Stateful<Div>, href: &Option<String>| {
+                if let Some(url) = href.clone() {
+                    container
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.85))
+                        .on_click(move |_, _, _| {
+                            let _ = open::that(&url);
+                        })
+                } else {
+                    container
+                }
+            };
+
+            match source {
+                RichImageSource::Embedded(image) => {
+                    let box_el = wrap_clickable(
+                        div()
+                            .id(SharedString::from(format!("rich-img-{id_prefix}")))
+                            .py(px(2.))
+                            .rounded(theme.radius_sm)
+                            .overflow_hidden()
+                            .child(render_sized_img(img(image.clone()))),
+                        href,
+                    );
+                    align_h_flex(*align).child(box_el).into_any_element()
+                }
+                RichImageSource::Remote(url) => {
+                    if show_remote_images {
+                        let box_el = wrap_clickable(
+                            div()
+                                .id(SharedString::from(format!("rich-img-{id_prefix}")))
+                                .py(px(2.))
+                                .rounded(theme.radius_sm)
+                                .overflow_hidden()
+                                .child(render_sized_img(img(SharedUri::from(url.clone())))),
+                            href,
+                        );
+                        align_h_flex(*align).child(box_el).into_any_element()
+                    } else {
+                        let alt_label: SharedString = if alt.trim().is_empty() {
+                            "Blocked external image".into()
+                        } else {
+                            format!("Image: {alt}").into()
+                        };
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(theme.radius_sm)
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.hairline)
+                            .text_size(px(11.5))
+                            .text_color(theme.text_tertiary)
+                            .child(alt_label)
+                            .into_any_element()
+                    }
+                }
+            }
+        }
+        RichBlock::Row { cells } => {
+            let mut row = h_flex().w_full().items_center().gap(px(12.));
+            for (c_idx, cell_blocks) in cells.iter().enumerate() {
+                let is_icon_cell = cell_blocks.len() == 1
+                    && matches!(
+                        cell_blocks[0],
+                        RichBlock::Image {
+                            width: Some(w),
+                            ..
+                        } if w <= 48.0
+                    );
+                let mut col = if is_icon_cell {
+                    v_flex().flex_shrink_0().gap(px(4.))
+                } else {
+                    v_flex().flex_1().min_w_0().gap(px(4.))
+                };
+                for (i_idx, inner) in cell_blocks.iter().enumerate() {
+                    col = col.child(render_rich_block(
+                        inner,
+                        &format!("{id_prefix}-r{c_idx}-{i_idx}"),
+                        theme,
+                        show_remote_images,
+                        bg_lum,
+                    ));
+                }
+                row = row.child(col);
+            }
+            row.into_any_element()
+        }
+        RichBlock::Card {
+            children,
+            bg_color,
+            border_color,
+            radius,
+        } => {
+            let (card_bg, inner_lum): (Hsla, f32) = if let Some(bg_hex) = bg_color {
+                (rgb(*bg_hex).into(), rgb_luminance(*bg_hex))
+            } else {
+                (theme.surface_secondary, theme.surface_secondary.l)
+            };
+            let card_border: Hsla = border_color
+                .map(|c| rgb(c).into())
+                .unwrap_or(theme.border);
+
+            let mut card = v_flex()
+                .w_full()
+                .p(px(14.))
+                .gap(px(8.))
+                .rounded(px(*radius))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border);
+
+            for (c_idx, child) in children.iter().enumerate() {
+                card = card.child(render_rich_block(
+                    child,
+                    &format!("{id_prefix}-c{c_idx}"),
+                    theme,
+                    show_remote_images,
+                    inner_lum,
+                ));
+            }
+            card.into_any_element()
+        }
+        RichBlock::Divider => div()
+            .w_full()
+            .h(px(1.))
+            .my(px(4.))
+            .bg(theme.hairline)
+            .into_any_element(),
+    }
+}
+

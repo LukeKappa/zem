@@ -3,6 +3,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use gpui::{Image, ImageFormat};
+use ego_tree::NodeRef;
+use scraper::node::Element;
+use scraper::{Html, Node};
 use serde::{Deserialize, Serialize};
 
 pub const RICH_PAYLOAD_PREFIX: &str = "<!--ZEM_RICH_V1-->\n";
@@ -11,7 +14,7 @@ pub const RICH_PAYLOAD_PREFIX: &str = "<!--ZEM_RICH_V1-->\n";
 pub const MAX_INLINE_IMAGES: usize = 8;
 /// Maximum raw bytes per inline CID image (768 KiB).
 pub const MAX_INLINE_IMAGE_BYTES: usize = 768 * 1024;
-/// Maximum rendered blocks in `EmailViewer` to keep layout fast and RAM flat.
+/// Maximum rendered top-level blocks in `EmailViewer` to keep layout fast and RAM flat.
 pub const MAX_RICH_BLOCKS: usize = 250;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,14 +57,38 @@ pub enum RichImageSource {
     Remote(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InlineStyle {
+    pub bg_color: Option<u32>,
+    pub text_color: Option<u32>,
+    pub border_color: Option<u32>,
+    pub border_radius: Option<f32>,
+    pub align: TextAlign,
+    pub bold: bool,
+    pub font_size: Option<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub enum RichBlock {
     Heading {
         level: u8,
         text: String,
+        align: TextAlign,
+        text_color: Option<u32>,
     },
     Paragraph {
         text: String,
+        align: TextAlign,
+        bold: bool,
+        text_color: Option<u32>,
     },
     Quote {
         text: String,
@@ -76,6 +103,9 @@ pub enum RichBlock {
         label: String,
         url: String,
         is_button: bool,
+        bg_color: Option<u32>,
+        text_color: Option<u32>,
+        align: TextAlign,
     },
     Image {
         source: RichImageSource,
@@ -83,6 +113,18 @@ pub enum RichBlock {
         width: Option<f32>,
         height: Option<f32>,
         href: Option<String>,
+        align: TextAlign,
+    },
+    /// Horizontal multi-column row (e.g. compact `<tr>` with 2–4 `<td>` cells such as icon + text or side-by-side actions).
+    Row {
+        cells: Vec<Vec<RichBlock>>,
+    },
+    /// Styled container card (e.g. bordered or shaded `<div>`/`<table>`/`<td>` panel).
+    Card {
+        children: Vec<RichBlock>,
+        bg_color: Option<u32>,
+        border_color: Option<u32>,
+        radius: f32,
     },
     Divider,
 }
@@ -140,6 +182,7 @@ impl RichDocument {
                             width: None,
                             height: None,
                             href: None,
+                            align: TextAlign::Left,
                         });
                     }
                 }
@@ -155,6 +198,7 @@ impl RichDocument {
                     width: None,
                     height: None,
                     href: None,
+                    align: TextAlign::Left,
                 });
             }
             return doc;
@@ -263,7 +307,12 @@ fn parse_plain_text_document(text: &str) -> RichDocument {
         let cleaned = strip_invisible_chars(buf);
         buf.clear();
         if !cleaned.trim().is_empty() {
-            out.push(RichBlock::Paragraph { text: cleaned });
+            out.push(RichBlock::Paragraph {
+                text: cleaned,
+                align: TextAlign::Left,
+                bold: false,
+                text_color: None,
+            });
         }
     };
     let flush_quote = |buf: &mut String, out: &mut Vec<RichBlock>| {
@@ -313,450 +362,589 @@ fn parse_plain_text_document(text: &str) -> RichDocument {
     }
 }
 
-/// Lightweight streaming HTML -> `RichDocument` parser.
-/// - Skips `<style>`, `<script>`, `<head>`, `<title>`, and hidden preheader blocks
-///   (`display:none`, `visibility:hidden`, `opacity:0`, `max-height:0`, `font-size:0`, `hidden`).
+/// HTML5 DOM -> `RichDocument` walker powered by `scraper` (`html5ever`).
+///
+/// - Spec-compliant HTML5 parsing & entity decoding (handles malformed tags, comments, `<style>`/`<script>`/`<head>`).
+/// - Skips hidden preheader subtrees (`display:none`, `visibility:hidden`, `opacity:0`, `max-height:0`, `font-size:0`, `mso-hide:all`, `hidden`, `aria-hidden="true"`).
 /// - Strips invisible soft-hyphen / zero-width preheader padding (`&shy;`, `&zwnj;`, etc.).
-/// - Preserves HTML `width`/`height` on `<img>` so small icons stay crisp `16–24px`.
-/// - Makes linked images (`<a><img/></a>`) clickable directly instead of emitting raw tracking URLs.
+/// - Honors inline styles (`background-color`, `color`, `border`, `border-radius`, `text-align`, `font-weight`, `width`, `height`).
+/// - Renders compact multi-cell table rows (`<tr>` with 2–4 `<td>` cells) horizontally via `RichBlock::Row`.
+/// - Preserves styled container cards (`RichBlock::Card`) and colored CTA buttons (`RichBlock::Link`).
 fn parse_html_to_document(
     html: &str,
     cid_map: &HashMap<String, Arc<Image>>,
     raw_text: &str,
 ) -> RichDocument {
-    let mut blocks: Vec<RichBlock> = Vec::new();
-    let mut remote_image_count = 0usize;
-    let mut inline_image_count = 0usize;
-    let mut truncated = false;
-
-    let mut text_buf = String::new();
-    let mut quote_depth = 0usize;
-    let mut heading_level: Option<u8> = None;
-    let mut in_list_item = false;
-    let mut in_pre = false;
-    let mut active_link_url: Option<String> = None;
-    let mut active_link_is_button = false;
-    let mut active_link_had_image = false;
-    let mut link_label_buf = String::new();
-
-    // Stack of hidden container tags (e.g. preheader <div style="display:none">)
-    let mut hidden_tag_stack: Vec<String> = Vec::new();
-
-    let flush_text = |buf: &mut String,
-                      out: &mut Vec<RichBlock>,
-                      heading_level: Option<u8>,
-                      quote_depth: usize,
-                      in_list_item: bool,
-                      in_pre: bool| {
-        let stripped = strip_invisible_chars(buf);
-        buf.clear();
-        let content = if in_pre {
-            stripped.trim_end().to_string()
-        } else {
-            collapse_whitespace(&stripped)
-        };
-        if content.is_empty() {
-            return;
-        }
-        if let Some(lvl) = heading_level {
-            out.push(RichBlock::Heading {
-                level: lvl,
-                text: content,
-            });
-        } else if in_pre {
-            out.push(RichBlock::CodeBlock { text: content });
-        } else if quote_depth > 0 {
-            out.push(RichBlock::Quote { text: content });
-        } else if in_list_item {
-            out.push(RichBlock::ListItem { text: content });
-        } else {
-            out.push(RichBlock::Paragraph { text: content });
-        }
+    let document = Html::parse_document(html);
+    let mut ctx = WalkContext {
+        cid_map,
+        remote_image_count: 0,
+        inline_image_count: 0,
+        block_budget: MAX_RICH_BLOCKS,
+        truncated: false,
     };
 
-    let bytes = html.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if blocks.len() >= MAX_RICH_BLOCKS {
-            truncated = true;
-            break;
-        }
+    // Start at <body> if present, otherwise root
+    let start_node = document
+        .tree
+        .root()
+        .descendants()
+        .find(|n| matches!(n.value(), Node::Element(el) if el.name().eq_ignore_ascii_case("body")))
+        .unwrap_or_else(|| document.tree.root());
 
-        if bytes[i] == b'<' {
-            // HTML comment <!-- ... -->
-            if html[i..].starts_with("<!--") {
-                if let Some(end) = html[i + 4..].find("-->") {
-                    i += 4 + end + 3;
-                    continue;
-                }
-            }
-
-            let Some(close_rel) = html[i + 1..].find('>') else {
-                break;
-            };
-            let tag_raw = &html[i + 1..i + 1 + close_rel];
-            i += close_rel + 2;
-
-            let trimmed = tag_raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('?') {
-                continue;
-            }
-            let is_closing = trimmed.starts_with('/');
-            let is_self_closing = trimmed.ends_with('/');
-            let tag_body = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
-            let tag_name = tag_body
-                .split(|c: char| c.is_whitespace() || c == '/')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            // Skip raw-text elements immediately
-            if !is_closing && matches!(tag_name.as_str(), "style" | "script" | "head" | "title") {
-                let closing = format!("</{tag_name}");
-                if let Some(end_rel) = find_ascii_case_insensitive(&html[i..], &closing) {
-                    let after_close = i + end_rel + closing.len();
-                    if let Some(gt_rel) = html[after_close..].find('>') {
-                        i = after_close + gt_rel + 1;
-                    } else {
-                        i = bytes.len();
-                    }
-                } else {
-                    i = bytes.len();
-                }
-                continue;
-            }
-
-            // If we are inside a hidden subtree (e.g. preheader div with display:none),
-            // track matching open/close tags until we exit the hidden root.
-            if !hidden_tag_stack.is_empty() {
-                if is_closing {
-                    if let Some(pos) = hidden_tag_stack.iter().rposition(|t| t == &tag_name) {
-                        hidden_tag_stack.truncate(pos);
-                    }
-                } else if !is_self_closing && !is_void_html_tag(&tag_name) {
-                    if hidden_tag_stack.last().map(String::as_str) == Some(tag_name.as_str()) {
-                        hidden_tag_stack.push(tag_name);
-                    }
-                }
-                continue;
-            }
-
-            // Detect hidden elements (preheaders, screen-reader-only / collapsed email spacers)
-            if !is_closing
-                && !is_self_closing
-                && !is_void_html_tag(&tag_name)
-                && is_hidden_element(tag_body)
-            {
-                hidden_tag_stack.push(tag_name);
-                continue;
-            }
-
-            if !is_closing {
-                match tag_name.as_str() {
-                    "br" => {
-                        if active_link_url.is_some() {
-                            link_label_buf.push(' ');
-                        } else {
-                            text_buf.push('\n');
-                        }
-                    }
-                    "hr" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        blocks.push(RichBlock::Divider);
-                    }
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        heading_level = tag_name[1..].parse::<u8>().ok();
-                    }
-                    "p" | "div" | "tr" | "section" | "article" | "header" | "footer" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                    }
-                    "blockquote" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        quote_depth += 1;
-                    }
-                    "li" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        in_list_item = true;
-                    }
-                    "pre" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        in_pre = true;
-                    }
-                    "td" | "th" => {
-                        if !text_buf.is_empty() && !text_buf.ends_with(' ') {
-                            text_buf.push(' ');
-                        }
-                    }
-                    "a" => {
-                        if let Some(href) = extract_attr(tag_body, "href") {
-                            let href = decode_html_entities(&href).trim().to_string();
-                            if href.starts_with("http://")
-                                || href.starts_with("https://")
-                                || href.starts_with("mailto:")
-                            {
-                                active_link_url = Some(href);
-                                active_link_is_button = looks_like_cta_button(tag_body);
-                                active_link_had_image = false;
-                                link_label_buf.clear();
-                            }
-                        }
-                    }
-                    "img" => {
-                        if let Some(src) = extract_attr(tag_body, "src") {
-                            let src = decode_html_entities(&src).trim().to_string();
-                            let alt = extract_attr(tag_body, "alt")
-                                .map(|a| decode_html_entities(&a))
-                                .unwrap_or_default();
-                            if !is_tracking_pixel(tag_body, &src) {
-                                let resolved = if let Some(cid_part) = src.strip_prefix("cid:") {
-                                    cid_map
-                                        .get(&normalize_cid(cid_part))
-                                        .cloned()
-                                        .map(RichImageSource::Embedded)
-                                } else if src.starts_with("data:image/") {
-                                    decode_data_uri_image(&src).map(RichImageSource::Embedded)
-                                } else if src.starts_with("https://") || src.starts_with("http://")
-                                {
-                                    Some(RichImageSource::Remote(src))
-                                } else {
-                                    None
-                                };
-
-                                if let Some(source) = resolved {
-                                    flush_text(
-                                        &mut text_buf,
-                                        &mut blocks,
-                                        heading_level,
-                                        quote_depth,
-                                        in_list_item,
-                                        in_pre,
-                                    );
-                                    let width = extract_dimension(tag_body, "width");
-                                    let height = extract_dimension(tag_body, "height");
-                                    let href = active_link_url.clone();
-                                    if active_link_url.is_some() {
-                                        active_link_had_image = true;
-                                    }
-                                    match &source {
-                                        RichImageSource::Embedded(_) => inline_image_count += 1,
-                                        RichImageSource::Remote(_) => remote_image_count += 1,
-                                    }
-                                    blocks.push(RichBlock::Image {
-                                        source,
-                                        alt,
-                                        width,
-                                        height,
-                                        href,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                match tag_name.as_str() {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        heading_level = None;
-                    }
-                    "p" | "div" | "tr" | "section" | "article" | "header" | "footer" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                    }
-                    "blockquote" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        quote_depth = quote_depth.saturating_sub(1);
-                    }
-                    "li" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        in_list_item = false;
-                    }
-                    "pre" => {
-                        flush_text(
-                            &mut text_buf,
-                            &mut blocks,
-                            heading_level,
-                            quote_depth,
-                            in_list_item,
-                            in_pre,
-                        );
-                        in_pre = false;
-                    }
-                    "a" => {
-                        if let Some(url) = active_link_url.take() {
-                            let is_button = active_link_is_button;
-                            let had_image = active_link_had_image;
-                            active_link_is_button = false;
-                            active_link_had_image = false;
-
-                            let cleaned = strip_invisible_chars(&link_label_buf);
-                            let label = collapse_whitespace(&cleaned);
-                            link_label_buf.clear();
-
-                            // If this <a> only wrapped an <img>, the image itself is already clickable —
-                            // don't dump a raw tracking URL bar underneath it!
-                            if label.is_empty() && had_image {
-                                continue;
-                            }
-
-                            if !url.is_empty() {
-                                flush_text(
-                                    &mut text_buf,
-                                    &mut blocks,
-                                    heading_level,
-                                    quote_depth,
-                                    in_list_item,
-                                    in_pre,
-                                );
-                                let display = if label.is_empty() {
-                                    shorten_url_display(&url)
-                                } else {
-                                    label
-                                };
-                                blocks.push(RichBlock::Link {
-                                    label: display,
-                                    url,
-                                    is_button,
-                                });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            let next_tag = html[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
-            if hidden_tag_stack.is_empty() {
-                let decoded = decode_html_entities(&html[i..next_tag]);
-                if active_link_url.is_some() {
-                    link_label_buf.push_str(&decoded);
-                } else {
-                    text_buf.push_str(&decoded);
-                }
-            }
-            i = next_tag;
-        }
-    }
-
-    if !truncated {
-        flush_text(
-            &mut text_buf,
-            &mut blocks,
-            heading_level,
-            quote_depth,
-            in_list_item,
-            in_pre,
-        );
-    }
+    let mut blocks = Vec::new();
+    let base_state = InheritedState::default();
+    walk_children(start_node, &mut ctx, base_state, &mut blocks);
 
     RichDocument {
         blocks,
         raw_text: raw_text.to_string(),
         raw_html: None,
-        remote_image_count,
-        inline_image_count,
-        truncated,
+        remote_image_count: ctx.remote_image_count,
+        inline_image_count: ctx.inline_image_count,
+        truncated: ctx.truncated,
     }
 }
 
-fn is_void_html_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+struct WalkContext<'a> {
+    cid_map: &'a HashMap<String, Arc<Image>>,
+    remote_image_count: usize,
+    inline_image_count: usize,
+    block_budget: usize,
+    truncated: bool,
+}
+
+impl<'a> WalkContext<'a> {
+    fn take_budget(&mut self) -> bool {
+        if self.block_budget == 0 {
+            self.truncated = true;
+            return false;
+        }
+        self.block_budget -= 1;
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InheritedState {
+    quote_depth: usize,
+    in_list_item: bool,
+    in_pre: bool,
+    heading_level: Option<u8>,
+    align: TextAlign,
+    bold: bool,
+    text_color: Option<u32>,
+    card_depth: usize,
+}
+
+fn walk_children(
+    parent: NodeRef<'_, Node>,
+    ctx: &mut WalkContext<'_>,
+    state: InheritedState,
+    out: &mut Vec<RichBlock>,
+) {
+    let mut inline_text = String::new();
+
+    for child in parent.children() {
+        if ctx.truncated {
+            break;
+        }
+        match child.value() {
+            Node::Text(t) => {
+                inline_text.push_str(t);
+            }
+            Node::Element(el) => {
+                let tag = el.name().to_ascii_lowercase();
+                if matches!(
+                    tag.as_str(),
+                    "head" | "style" | "script" | "title" | "noscript" | "template" | "svg"
+                ) {
+                    continue;
+                }
+                if is_hidden_element(el) {
+                    continue;
+                }
+
+                match tag.as_str() {
+                    "br" => {
+                        inline_text.push('\n');
+                    }
+                    "hr" => {
+                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        if ctx.take_budget() {
+                            out.push(RichBlock::Divider);
+                        }
+                    }
+                    "b" | "strong" => {
+                        let bold_text = collect_plain_text(child);
+                        if !bold_text.is_empty() {
+                            // If this is the only text in a block, flush as bold paragraph; otherwise append inline
+                            if inline_text.trim().is_empty() && has_no_other_text_siblings(child) {
+                                let mut bold_state = state;
+                                bold_state.bold = true;
+                                let mut buf = bold_text;
+                                flush_inline_text(&mut buf, bold_state, ctx, out);
+                            } else {
+                                inline_text.push_str(&bold_text);
+                            }
+                        }
+                    }
+                    "span" | "em" | "i" | "u" | "small" | "mark" | "font" | "label" | "sup"
+                    | "sub" | "code" => {
+                        // Inline formatting wrappers: if they contain links/images/blocks, recurse; otherwise append text
+                        if contains_rich_descendant(child) {
+                            flush_inline_text(&mut inline_text, state, ctx, out);
+                            let child_style = parse_element_style(el);
+                            let mut next = state;
+                            if child_style.bold {
+                                next.bold = true;
+                            }
+                            if child_style.text_color.is_some() {
+                                next.text_color = child_style.text_color;
+                            }
+                            walk_children(child, ctx, next, out);
+                        } else {
+                            inline_text.push_str(&collect_plain_text(child));
+                        }
+                    }
+                    "a" => {
+                        handle_anchor(child, el, &mut inline_text, state, ctx, out);
+                    }
+                    "img" => {
+                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        if let Some(block) = build_image_block(el, None, state.align, ctx) {
+                            if ctx.take_budget() {
+                                out.push(block);
+                            }
+                        }
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        let lvl = tag[1..].parse::<u8>().unwrap_or(2);
+                        let style = parse_element_style(el);
+                        let mut next = state;
+                        next.heading_level = Some(lvl);
+                        if style.align != TextAlign::Left {
+                            next.align = style.align;
+                        }
+                        if style.text_color.is_some() {
+                            next.text_color = style.text_color;
+                        }
+                        walk_children(child, ctx, next, out);
+                    }
+                    "blockquote" => {
+                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        let mut next = state;
+                        next.quote_depth += 1;
+                        walk_children(child, ctx, next, out);
+                    }
+                    "li" => {
+                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        let mut next = state;
+                        next.in_list_item = true;
+                        walk_children(child, ctx, next, out);
+                    }
+                    "pre" => {
+                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        let mut next = state;
+                        next.in_pre = true;
+                        walk_children(child, ctx, next, out);
+                    }
+                    "tr" => {
+                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        handle_table_row(child, state, ctx, out);
+                    }
+                    "table" | "div" | "section" | "article" | "header" | "footer" | "td" | "th"
+                    | "p" | "center" | "ul" | "ol" | "tbody" | "thead" | "tfoot" => {
+                        flush_inline_text(&mut inline_text, state, ctx, out);
+                        let style = parse_element_style(el);
+                        let mut next = state;
+                        if tag == "center" {
+                            next.align = TextAlign::Center;
+                        } else if style.align != TextAlign::Left {
+                            next.align = style.align;
+                        }
+                        if style.bold {
+                            next.bold = true;
+                        }
+                        if style.text_color.is_some() {
+                            next.text_color = style.text_color;
+                        }
+
+                        // Detect visually distinct card containers (explicit border or shaded background, max 1 level deep)
+                        let is_card_candidate = next.card_depth == 0
+                            && matches!(tag.as_str(), "div" | "table" | "td" | "section")
+                            && (style.border_color.is_some()
+                                || style.bg_color.map(is_distinct_card_bg).unwrap_or(false));
+
+                        if is_card_candidate {
+                            let mut card_children = Vec::new();
+                            let mut card_state = next;
+                            card_state.card_depth = 1;
+                            walk_children(child, ctx, card_state, &mut card_children);
+                            if !card_children.is_empty() {
+                                if card_children.len() == 1
+                                    && matches!(card_children[0], RichBlock::Link { is_button: true, .. })
+                                {
+                                    // Don't double-wrap a single CTA button table cell in a card
+                                    out.extend(card_children);
+                                } else if ctx.take_budget() {
+                                    out.push(RichBlock::Card {
+                                        children: card_children,
+                                        bg_color: style.bg_color,
+                                        border_color: style.border_color,
+                                        radius: style.border_radius.unwrap_or(8.0).clamp(0.0, 16.0),
+                                    });
+                                }
+                            }
+                        } else {
+                            walk_children(child, ctx, next, out);
+                        }
+                    }
+                    _ => {
+                        walk_children(child, ctx, state, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    flush_inline_text(&mut inline_text, state, ctx, out);
+}
+
+fn handle_anchor(
+    node: NodeRef<'_, Node>,
+    el: &Element,
+    inline_text: &mut String,
+    state: InheritedState,
+    ctx: &mut WalkContext<'_>,
+    out: &mut Vec<RichBlock>,
+) {
+    let href = el
+        .attr("href")
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:"))
+        .map(str::to_string);
+
+    let Some(url) = href else {
+        // Non-http anchor (e.g. #anchor): just walk children normally
+        walk_children(node, ctx, state, out);
+        return;
+    };
+
+    // Check if anchor contains any <img> descendants
+    let imgs: Vec<&Element> = node
+        .descendants()
+        .filter_map(|d| match d.value() {
+            Node::Element(e) if e.name().eq_ignore_ascii_case("img") => Some(e),
+            _ => None,
+        })
+        .collect();
+
+    let raw_label = collect_plain_text(node);
+    let cleaned_label = collapse_whitespace(&strip_invisible_chars(&raw_label));
+
+    if !imgs.is_empty() {
+        flush_inline_text(inline_text, state, ctx, out);
+        let mut emitted_img = false;
+        for img_el in imgs {
+            if let Some(block) = build_image_block(img_el, Some(url.clone()), state.align, ctx) {
+                if ctx.take_budget() {
+                    out.push(block);
+                    emitted_img = true;
+                }
+            }
+        }
+        // If anchor ONLY wrapped an image (no visible text), don't emit a raw tracking URL bar!
+        if cleaned_label.is_empty() && emitted_img {
+            return;
+        }
+    }
+
+    let style = parse_element_style(el);
+    let is_button = looks_like_cta_button(el, &style);
+    let label = if cleaned_label.is_empty() {
+        shorten_url_display(&url)
+    } else {
+        cleaned_label
+    };
+
+    flush_inline_text(inline_text, state, ctx, out);
+    if ctx.take_budget() {
+        out.push(RichBlock::Link {
+            label,
+            url,
+            is_button,
+            bg_color: style.bg_color,
+            text_color: style.text_color,
+            align: if style.align != TextAlign::Left {
+                style.align
+            } else {
+                state.align
+            },
+        });
+    }
+}
+
+/// Handle a `<tr>`: if it has 2–4 compact non-empty `<td>`/`<th>` cells (like icon + text,
+/// key + value, or side-by-side buttons), group them into a horizontal `RichBlock::Row`.
+/// Single-cell rows unwrap transparently; large/complex rows stack vertically.
+fn handle_table_row(
+    tr_node: NodeRef<'_, Node>,
+    state: InheritedState,
+    ctx: &mut WalkContext<'_>,
+    out: &mut Vec<RichBlock>,
+) {
+    let direct_cells: Vec<NodeRef<'_, Node>> = tr_node
+        .children()
+        .filter(|c| {
+            matches!(
+                c.value(),
+                Node::Element(el)
+                    if (el.name().eq_ignore_ascii_case("td") || el.name().eq_ignore_ascii_case("th"))
+                        && !is_hidden_element(el)
+            )
+        })
+        .collect();
+
+    if direct_cells.len() <= 1 {
+        walk_children(tr_node, ctx, state, out);
+        return;
+    }
+
+    let mut rendered_cells: Vec<Vec<RichBlock>> = Vec::new();
+    for cell in direct_cells {
+        if ctx.truncated {
+            break;
+        }
+        let mut cell_blocks = Vec::new();
+        let mut cell_state = state;
+        if let Node::Element(el) = cell.value() {
+            let st = parse_element_style(el);
+            if st.align != TextAlign::Left {
+                cell_state.align = st.align;
+            }
+            if st.bold {
+                cell_state.bold = true;
+            }
+            if st.text_color.is_some() {
+                cell_state.text_color = st.text_color;
+            }
+        }
+        walk_children(cell, ctx, cell_state, &mut cell_blocks);
+        if !cell_blocks.is_empty() {
+            rendered_cells.push(cell_blocks);
+        }
+    }
+
+    if rendered_cells.is_empty() {
+        return;
+    }
+
+    // If only 1 cell actually had content (very common with spacer <td>s), unwrap it
+    if rendered_cells.len() == 1 {
+        out.extend(rendered_cells.into_iter().next().unwrap());
+        return;
+    }
+
+    // Keep horizontal layout for compact 2–4 column rows (no nested Cards/Rows inside)
+    let is_compact = rendered_cells.len() <= 4
+        && rendered_cells.iter().all(|c| {
+            c.len() <= 3
+                && !c
+                    .iter()
+                    .any(|b| matches!(b, RichBlock::Card { .. } | RichBlock::Row { .. }))
+        });
+
+    if is_compact {
+        if ctx.take_budget() {
+            out.push(RichBlock::Row {
+                cells: rendered_cells,
+            });
+        }
+    } else {
+        for cell in rendered_cells {
+            out.extend(cell);
+        }
+    }
+}
+
+fn build_image_block(
+    el: &Element,
+    href: Option<String>,
+    align: TextAlign,
+    ctx: &mut WalkContext<'_>,
+) -> Option<RichBlock> {
+    let src = el.attr("src")?.trim().to_string();
+    if src.is_empty() || is_tracking_pixel(el, &src) {
+        return None;
+    }
+    let alt = el.attr("alt").unwrap_or("").trim().to_string();
+
+    let source = if let Some(cid_part) = src.strip_prefix("cid:") {
+        ctx.cid_map
+            .get(&normalize_cid(cid_part))
+            .cloned()
+            .map(RichImageSource::Embedded)?
+    } else if src.starts_with("data:image/") {
+        decode_data_uri_image(&src).map(RichImageSource::Embedded)?
+    } else if src.starts_with("https://") || src.starts_with("http://") {
+        RichImageSource::Remote(src)
+    } else {
+        return None;
+    };
+
+    match &source {
+        RichImageSource::Embedded(_) => ctx.inline_image_count += 1,
+        RichImageSource::Remote(_) => ctx.remote_image_count += 1,
+    }
+
+    let width = extract_dimension(el, "width");
+    let height = extract_dimension(el, "height");
+    let el_align = parse_element_style(el).align;
+
+    Some(RichBlock::Image {
+        source,
+        alt,
+        width,
+        height,
+        href,
+        align: if el_align != TextAlign::Left {
+            el_align
+        } else {
+            align
+        },
+    })
+}
+
+fn flush_inline_text(
+    buf: &mut String,
+    state: InheritedState,
+    ctx: &mut WalkContext<'_>,
+    out: &mut Vec<RichBlock>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let stripped = strip_invisible_chars(buf);
+    buf.clear();
+    let content = if state.in_pre {
+        stripped.trim_end().to_string()
+    } else {
+        collapse_whitespace(&stripped)
+    };
+    if content.is_empty() {
+        return;
+    }
+    if !ctx.take_budget() {
+        return;
+    }
+
+    if let Some(level) = state.heading_level {
+        out.push(RichBlock::Heading {
+            level,
+            text: content,
+            align: state.align,
+            text_color: state.text_color,
+        });
+    } else if state.in_pre {
+        out.push(RichBlock::CodeBlock { text: content });
+    } else if state.quote_depth > 0 {
+        out.push(RichBlock::Quote { text: content });
+    } else if state.in_list_item {
+        out.push(RichBlock::ListItem { text: content });
+    } else {
+        out.push(RichBlock::Paragraph {
+            text: content,
+            align: state.align,
+            bold: state.bold,
+            text_color: state.text_color,
+        });
+    }
+}
+
+fn collect_plain_text(node: NodeRef<'_, Node>) -> String {
+    let mut out = String::new();
+    for desc in node.descendants() {
+        match desc.value() {
+            Node::Text(t) => {
+                // Skip text inside hidden ancestors
+                let hidden = desc.ancestors().any(|a| match a.value() {
+                    Node::Element(el) => {
+                        matches!(
+                            el.name().to_ascii_lowercase().as_str(),
+                            "style" | "script" | "head" | "title" | "noscript" | "template"
+                        ) || is_hidden_element(el)
+                    }
+                    _ => false,
+                });
+                if !hidden {
+                    out.push_str(t);
+                }
+            }
+            Node::Element(el) if el.name().eq_ignore_ascii_case("br") => {
+                out.push(' ');
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn contains_rich_descendant(node: NodeRef<'_, Node>) -> bool {
+    node.descendants().skip(1).any(|d| match d.value() {
+        Node::Element(el) => matches!(
+            el.name().to_ascii_lowercase().as_str(),
+            "a" | "img"
+                | "div"
+                | "p"
+                | "table"
+                | "tr"
+                | "ul"
+                | "ol"
+                | "li"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "blockquote"
+                | "hr"
+        ),
+        _ => false,
+    })
+}
+
+fn has_no_other_text_siblings(node: NodeRef<'_, Node>) -> bool {
+    let Some(parent) = node.parent() else {
+        return true;
+    };
+    parent.children().all(|sib| {
+        if sib.id() == node.id() {
+            return true;
+        }
+        match sib.value() {
+            Node::Text(t) => strip_invisible_chars(t).trim().is_empty(),
+            _ => false,
+        }
+    })
 }
 
 /// Detect hidden preheader / screen-reader / invisible spacer elements in HTML emails.
-fn is_hidden_element(tag_body: &str) -> bool {
-    let lower = tag_body.to_ascii_lowercase();
-    if lower.contains(" hidden") || lower.contains("aria-hidden=\"true\"") {
+fn is_hidden_element(el: &Element) -> bool {
+    if el.attr("hidden").is_some() {
         return true;
     }
-    if let Some(style) = extract_attr(tag_body, "style") {
+    if el
+        .attr("aria-hidden")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(style) = el.attr("style") {
         let compact: String = style
             .chars()
             .filter(|c| !c.is_whitespace())
@@ -777,19 +965,168 @@ fn is_hidden_element(tag_body: &str) -> bool {
     false
 }
 
-/// Heuristic: does an `<a>` tag look like a styled CTA button (background color / border / padding)?
-fn looks_like_cta_button(tag_body: &str) -> bool {
-    if let Some(style) = extract_attr(tag_body, "style") {
-        let lower = style.to_ascii_lowercase();
-        if lower.contains("background-color")
-            || lower.contains("background:")
-            || lower.contains("border-radius")
-            || lower.contains("border:")
-        {
-            return true;
+/// Parse inline `style="..."` and legacy HTML attributes (`bgcolor`, `align`, `color`).
+fn parse_element_style(el: &Element) -> InlineStyle {
+    let mut st = InlineStyle::default();
+
+    if let Some(bgcolor) = el.attr("bgcolor") {
+        st.bg_color = parse_css_color(bgcolor);
+    }
+    if let Some(color) = el.attr("color") {
+        st.text_color = parse_css_color(color);
+    }
+    if let Some(align) = el.attr("align") {
+        st.align = parse_text_align(align);
+    }
+
+    if let Some(style) = el.attr("style") {
+        for decl in style.split(';') {
+            let Some((raw_k, raw_v)) = decl.split_once(':') else {
+                continue;
+            };
+            let k = raw_k.trim().to_ascii_lowercase();
+            let v = raw_v
+                .trim()
+                .trim_end_matches("!important")
+                .trim();
+
+            match k.as_str() {
+                "background-color" => {
+                    if let Some(c) = parse_css_color(v) {
+                        st.bg_color = Some(c);
+                    }
+                }
+                "background" => {
+                    // Pick first color token in shorthand e.g. "#2557a7 none"
+                    for tok in v.split_whitespace() {
+                        if let Some(c) = parse_css_color(tok) {
+                            st.bg_color = Some(c);
+                            break;
+                        }
+                    }
+                }
+                "color" => {
+                    if let Some(c) = parse_css_color(v) {
+                        st.text_color = Some(c);
+                    }
+                }
+                "border-color" => {
+                    if let Some(c) = parse_css_color(v) {
+                        st.border_color = Some(c);
+                    }
+                }
+                "border" | "border-top" | "border-bottom" => {
+                    let lower = v.to_ascii_lowercase();
+                    if !lower.contains("none") && !lower.starts_with('0') {
+                        for tok in v.split_whitespace() {
+                            if let Some(c) = parse_css_color(tok) {
+                                st.border_color = Some(c);
+                                break;
+                            }
+                        }
+                    }
+                }
+                "border-radius" => {
+                    if let Some(first) = v.split_whitespace().next() {
+                        if let Some(px) = parse_px_number(first) {
+                            st.border_radius = Some(px);
+                        }
+                    }
+                }
+                "text-align" => {
+                    st.align = parse_text_align(v);
+                }
+                "font-weight" => {
+                    let lower = v.to_ascii_lowercase();
+                    if lower == "bold"
+                        || lower == "bolder"
+                        || lower
+                            .parse::<u32>()
+                            .map(|w| w >= 600)
+                            .unwrap_or(false)
+                    {
+                        st.bold = true;
+                    }
+                }
+                "font-size" => {
+                    st.font_size = parse_px_number(v);
+                }
+                _ => {}
+            }
         }
     }
-    if let Some(class) = extract_attr(tag_body, "class") {
+
+    st
+}
+
+fn parse_text_align(v: &str) -> TextAlign {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "center" => TextAlign::Center,
+        "right" | "end" => TextAlign::Right,
+        _ => TextAlign::Left,
+    }
+}
+
+/// Parse common CSS colors (`#rgb`, `#rrggbb`, `rgb(r,g,b)`, basic named colors) into `0xRRGGBB`.
+pub fn parse_css_color(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "transparent" || s == "inherit" || s == "initial" || s == "none" {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            return u32::from_str_radix(hex, 16).ok();
+        } else if hex.len() == 3 {
+            let b = hex.as_bytes();
+            let r = u32::from_str_radix(std::str::from_utf8(&[b[0], b[0]]).ok()?, 16).ok()?;
+            let g = u32::from_str_radix(std::str::from_utf8(&[b[1], b[1]]).ok()?, 16).ok()?;
+            let bl = u32::from_str_radix(std::str::from_utf8(&[b[2], b[2]]).ok()?, 16).ok()?;
+            return Some((r << 16) | (g << 8) | bl);
+        }
+    }
+    if let Some(inner) = s
+        .strip_prefix("rgb(")
+        .or_else(|| s.strip_prefix("rgba("))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() >= 3 {
+            let r = parts[0].trim().parse::<u32>().ok()?.min(255);
+            let g = parts[1].trim().parse::<u32>().ok()?.min(255);
+            let b = parts[2].trim().parse::<u32>().ok()?.min(255);
+            if parts.len() == 4 {
+                if let Ok(a) = parts[3].trim().parse::<f32>() {
+                    if a <= 0.05 {
+                        return None;
+                    }
+                }
+            }
+            return Some((r << 16) | (g << 8) | b);
+        }
+    }
+    match s.as_str() {
+        "white" => Some(0xFFFFFF),
+        "black" => Some(0x000000),
+        "red" => Some(0xE03E3E),
+        "blue" => Some(0x2557A7),
+        "green" => Some(0x2E7D32),
+        "gray" | "grey" => Some(0x767676),
+        _ => None,
+    }
+}
+
+/// True if a container background color is a non-white / non-black shaded panel (or subtle card tint).
+fn is_distinct_card_bg(rgb: u32) -> bool {
+    // Ignore pure white (#ffffff) and pure black (#000000) wrapper tables
+    rgb != 0xFFFFFF && rgb != 0x000000
+}
+
+/// Heuristic: does an `<a>` tag look like a styled CTA button (background color / border / padding / btn class)?
+fn looks_like_cta_button(el: &Element, style: &InlineStyle) -> bool {
+    if style.bg_color.is_some() || style.border_color.is_some() || style.border_radius.is_some() {
+        return true;
+    }
+    if let Some(class) = el.attr("class") {
         let lower = class.to_ascii_lowercase();
         if lower.contains("btn") || lower.contains("button") || lower.contains("cta") {
             return true;
@@ -811,13 +1148,13 @@ fn shorten_url_display(url: &str) -> String {
 }
 
 /// Extract numeric pixel dimension from HTML attribute (`width="20"`) or inline CSS (`style="width:20px"`).
-fn extract_dimension(tag_body: &str, prop: &str) -> Option<f32> {
-    if let Some(val) = extract_attr(tag_body, prop) {
-        if let Some(px_val) = parse_px_number(&val) {
+fn extract_dimension(el: &Element, prop: &str) -> Option<f32> {
+    if let Some(val) = el.attr(prop) {
+        if let Some(px_val) = parse_px_number(val) {
             return Some(px_val);
         }
     }
-    if let Some(style) = extract_attr(tag_body, "style") {
+    if let Some(style) = el.attr("style") {
         for decl in style.split(';') {
             if let Some((k, v)) = decl.split_once(':') {
                 if k.trim().eq_ignore_ascii_case(prop) {
@@ -832,7 +1169,11 @@ fn extract_dimension(tag_body: &str, prop: &str) -> Option<f32> {
 }
 
 fn parse_px_number(raw: &str) -> Option<f32> {
-    let trimmed = raw.trim().to_ascii_lowercase();
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("!important")
+        .trim()
+        .to_ascii_lowercase();
     if trimmed.ends_with('%') || trimmed == "auto" {
         return None;
     }
@@ -845,18 +1186,9 @@ fn parse_px_number(raw: &str) -> Option<f32> {
     }
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
-}
-
-fn is_tracking_pixel(tag_body: &str, src: &str) -> bool {
+fn is_tracking_pixel(el: &Element, src: &str) -> bool {
     let is_tiny = |attr: &str| {
-        extract_dimension(tag_body, attr)
+        extract_dimension(el, attr)
             .map(|v| v <= 2.0)
             .unwrap_or(false)
     };
@@ -868,35 +1200,6 @@ fn is_tracking_pixel(tag_body: &str, src: &str) -> bool {
         || lower.contains("/track/")
         || lower.contains("pixel.")
         || lower.contains("/open?")
-}
-
-fn extract_attr(tag_body: &str, attr: &str) -> Option<String> {
-    let lower = tag_body.to_ascii_lowercase();
-    let needle = format!("{attr}=");
-    let mut search_from = 0usize;
-    while let Some(pos) = lower[search_from..].find(&needle) {
-        let abs = search_from + pos;
-        let prev_ok = abs == 0
-            || lower.as_bytes()[abs - 1].is_ascii_whitespace()
-            || lower.as_bytes()[abs - 1] == b'/';
-        if !prev_ok {
-            search_from = abs + needle.len();
-            continue;
-        }
-        let val_start = abs + needle.len();
-        let rest = tag_body[val_start..].trim_start();
-        if let Some(stripped) = rest.strip_prefix('"') {
-            return stripped.split('"').next().map(|s| s.to_string());
-        } else if let Some(stripped) = rest.strip_prefix('\'') {
-            return stripped.split('\'').next().map(|s| s.to_string());
-        } else {
-            return rest
-                .split(|c: char| c.is_whitespace() || c == '>')
-                .next()
-                .map(|s| s.to_string());
-        }
-    }
-    None
 }
 
 /// Remove invisible Unicode formatting & email preheader padding characters
@@ -942,32 +1245,30 @@ fn collapse_whitespace(s: &str) -> String {
     out
 }
 
-pub fn html_to_plain_text(html: &str) -> String {
-    let doc = parse_html_to_document(html, &HashMap::new(), "");
-    let mut out = String::new();
-    for block in doc.blocks {
+fn flatten_blocks_to_plain(blocks: &[RichBlock], out: &mut String) {
+    for block in blocks {
         match block {
             RichBlock::Heading { text, .. }
-            | RichBlock::Paragraph { text }
+            | RichBlock::Paragraph { text, .. }
             | RichBlock::CodeBlock { text } => {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
-                out.push_str(&text);
+                out.push_str(text);
             }
             RichBlock::Quote { text } => {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
                 out.push_str("> ");
-                out.push_str(&text);
+                out.push_str(text);
             }
             RichBlock::ListItem { text } => {
                 if !out.is_empty() {
                     out.push('\n');
                 }
                 out.push_str("• ");
-                out.push_str(&text);
+                out.push_str(text);
             }
             RichBlock::Link { label, url, .. } => {
                 if !out.is_empty() {
@@ -975,67 +1276,23 @@ pub fn html_to_plain_text(html: &str) -> String {
                 }
                 out.push_str(&format!("{label} ({url})"));
             }
+            RichBlock::Row { cells } => {
+                for cell in cells {
+                    flatten_blocks_to_plain(cell, out);
+                }
+            }
+            RichBlock::Card { children, .. } => {
+                flatten_blocks_to_plain(children, out);
+            }
             RichBlock::Divider => out.push_str("\n---\n"),
             RichBlock::Image { .. } => {}
         }
     }
-    out
 }
 
-fn decode_html_entities(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';').filter(|&p| p <= 12) {
-            let entity = &after[..semi];
-            let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" | "#39" => Some('\''),
-                "nbsp" | "ensp" | "emsp" | "thinsp" | "hairsp" => Some(' '),
-                "shy" => Some('\u{00AD}'),
-                "zwnj" => Some('\u{200C}'),
-                "zwj" => Some('\u{200D}'),
-                "ndash" => Some('–'),
-                "mdash" => Some('—'),
-                "hellip" => Some('…'),
-                "middot" => Some('·'),
-                "bull" => Some('•'),
-                "copy" => Some('©'),
-                "reg" => Some('®'),
-                "trade" => Some('™'),
-                "lsquo" => Some('‘'),
-                "rsquo" => Some('’'),
-                "ldquo" => Some('“'),
-                "rdquo" => Some('”'),
-                "euro" => Some('€'),
-                "pound" => Some('£'),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
+pub fn html_to_plain_text(html: &str) -> String {
+    let doc = parse_html_to_document(html, &HashMap::new(), "");
+    let mut out = String::new();
+    flatten_blocks_to_plain(&doc.blocks, &mut out);
     out
 }
