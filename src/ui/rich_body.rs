@@ -71,9 +71,11 @@ pub struct InlineStyle {
     pub text_color: Option<u32>,
     pub border_color: Option<u32>,
     pub border_radius: Option<f32>,
-    pub align: TextAlign,
+    pub align: Option<TextAlign>,
     pub bold: bool,
     pub font_size: Option<f32>,
+    pub no_underline: bool,
+    pub is_block: bool,
 }
 
 /// A styled / clickable byte range within a `Paragraph` or `ListItem` string.
@@ -86,6 +88,7 @@ pub struct InlineSpan {
     pub italic: bool,
     pub link_url: Option<String>,
     pub color: Option<u32>,
+    pub no_underline: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +131,7 @@ pub enum RichBlock {
         height: Option<f32>,
         href: Option<String>,
         align: TextAlign,
+        border_radius: Option<f32>,
     },
     /// Horizontal multi-column row (e.g. compact `<tr>` with 2–4 `<td>` cells such as icon + text or side-by-side actions).
     Row {
@@ -197,6 +201,7 @@ impl RichDocument {
                             height: None,
                             href: None,
                             align: TextAlign::Left,
+                            border_radius: None,
                         });
                     }
                 }
@@ -213,6 +218,7 @@ impl RichDocument {
                     height: None,
                     href: None,
                     align: TextAlign::Left,
+                    border_radius: None,
                 });
             }
             return doc;
@@ -390,6 +396,7 @@ struct InlinePiece {
     italic: bool,
     link_url: Option<String>,
     color: Option<u32>,
+    no_underline: bool,
 }
 
 impl InlineBuffer {
@@ -407,6 +414,7 @@ impl InlineBuffer {
             italic: false,
             link_url: None,
             color: None,
+            no_underline: false,
         });
     }
 
@@ -418,6 +426,18 @@ impl InlineBuffer {
         link_url: Option<String>,
         color: Option<u32>,
     ) {
+        self.push_styled_full(text, bold, italic, link_url, color, false);
+    }
+
+    fn push_styled_full(
+        &mut self,
+        text: String,
+        bold: bool,
+        italic: bool,
+        link_url: Option<String>,
+        color: Option<u32>,
+        no_underline: bool,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -427,6 +447,7 @@ impl InlineBuffer {
             italic,
             link_url,
             color,
+            no_underline,
         });
     }
 
@@ -473,6 +494,18 @@ impl InlineBuffer {
             if is_styled {
                 if let Some(start) = span_start {
                     if span_end > start {
+                        if let Some(last) = spans.last_mut() {
+                            if last.end == start
+                                && last.bold == p.bold
+                                && last.italic == p.italic
+                                && last.link_url == p.link_url
+                                && last.color == p.color
+                                && last.no_underline == p.no_underline
+                            {
+                                last.end = span_end;
+                                continue;
+                            }
+                        }
                         spans.push(InlineSpan {
                             start,
                             end: span_end,
@@ -480,6 +513,7 @@ impl InlineBuffer {
                             italic: p.italic,
                             link_url: p.link_url,
                             color: p.color,
+                            no_underline: p.no_underline,
                         });
                     }
                 }
@@ -663,7 +697,10 @@ fn walk_children(
                     }
                     "img" => {
                         flush_inline_buf(&mut inline_buf, state, ctx, out);
-                        if let Some(block) = build_image_block(el, None, state.align, ctx) {
+                        let parent_radius = parent_border_radius(child);
+                        if let Some(block) =
+                            build_image_block(el, None, state.align, parent_radius, ctx)
+                        {
                             if ctx.take_budget() {
                                 out.push(block);
                             }
@@ -675,8 +712,8 @@ fn walk_children(
                         let style = parse_element_style(el);
                         let mut next = state;
                         next.heading_level = Some(lvl);
-                        if style.align != TextAlign::Left {
-                            next.align = style.align;
+                        if let Some(a) = style.align {
+                            next.align = a;
                         }
                         if style.text_color.is_some() {
                             next.text_color = style.text_color;
@@ -712,8 +749,8 @@ fn walk_children(
                         let mut next = state;
                         if tag == "center" {
                             next.align = TextAlign::Center;
-                        } else if style.align != TextAlign::Left {
-                            next.align = style.align;
+                        } else if let Some(a) = style.align {
+                            next.align = a;
                         }
                         if style.bold {
                             next.bold = true;
@@ -726,7 +763,8 @@ fn walk_children(
                         let is_card_candidate = next.card_depth == 0
                             && matches!(tag.as_str(), "div" | "table" | "td" | "section")
                             && (style.border_color.is_some()
-                                || style.bg_color.map(is_distinct_card_bg).unwrap_or(false));
+                                || style.bg_color.map(is_distinct_card_bg).unwrap_or(false))
+                            && !is_outer_email_wrapper(child, el, &style);
 
                         if is_card_candidate {
                             let mut card_children = Vec::new();
@@ -803,11 +841,26 @@ fn handle_anchor(
     let raw_label = collect_plain_text(node);
     let cleaned_label = collapse_whitespace(&strip_invisible_chars(&raw_label));
 
+    let style = parse_element_style(el);
+    let is_button = looks_like_cta_button(el, &style);
+
     if !imgs.is_empty() {
-        flush_inline_buf(inline_buf, state, ctx, out);
+        let img_align = style.align.unwrap_or(state.align);
+        let parent_radius = style.border_radius.or_else(|| parent_border_radius(node));
         let mut emitted_img = false;
+        let mut flushed = false;
         for img_el in imgs {
-            if let Some(block) = build_image_block(img_el, Some(url.clone()), state.align, ctx) {
+            // Inside a labeled CTA button (e.g. "Watch now [arrow.png]"), skip tiny decorative icon images
+            if is_button && !cleaned_label.is_empty() && is_small_inline_icon(img_el) {
+                continue;
+            }
+            if let Some(block) =
+                build_image_block(img_el, Some(url.clone()), img_align, parent_radius, ctx)
+            {
+                if !flushed {
+                    flush_inline_buf(inline_buf, state, ctx, out);
+                    flushed = true;
+                }
                 if ctx.take_budget() {
                     out.push(block);
                     emitted_img = true;
@@ -820,20 +873,21 @@ fn handle_anchor(
         }
     }
 
-    let style = parse_element_style(el);
-    let is_button = looks_like_cta_button(el, &style);
-
-    // Keep non-button links inline when they sit alongside surrounding text in the same paragraph/cell
+    // Keep non-button links inline when they sit alongside surrounding text or inside a text block (<p>, <h*>, <li>)
     if !is_button
         && !cleaned_label.is_empty()
-        && (!inline_buf.is_empty() || has_text_or_inline_siblings(node))
+        && (!inline_buf.is_empty() || has_text_or_inline_siblings(node) || is_inline_text_parent(node))
     {
-        inline_buf.push_styled(
-            cleaned_label,
+        let no_underline =
+            style.no_underline && (style.is_block || !has_text_or_inline_siblings(node));
+        push_inline_anchor_pieces(
+            node,
+            inline_buf,
+            &url,
             style.bold || state.bold,
             false,
-            Some(url),
             style.text_color,
+            no_underline,
         );
         return;
     }
@@ -852,12 +906,87 @@ fn handle_anchor(
             is_button,
             bg_color: style.bg_color,
             text_color: style.text_color,
-            align: if style.align != TextAlign::Left {
-                style.align
-            } else {
-                state.align
-            },
+            align: style.align.unwrap_or(state.align),
         });
+    }
+}
+
+fn is_small_inline_icon(el: &Element) -> bool {
+    extract_dimension(el, "width").is_some_and(|w| w <= 24.0)
+        || extract_dimension(el, "height").is_some_and(|h| h <= 24.0)
+}
+
+fn is_inline_text_parent(node: NodeRef<'_, Node>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    matches!(
+        parent.value(),
+        Node::Element(el)
+            if matches!(
+                el.name().to_ascii_lowercase().as_str(),
+                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li"
+            )
+    )
+}
+
+fn push_inline_anchor_pieces(
+    node: NodeRef<'_, Node>,
+    inline_buf: &mut InlineBuffer,
+    url: &str,
+    bold: bool,
+    italic: bool,
+    color: Option<u32>,
+    no_underline: bool,
+) {
+    for child in node.children() {
+        match child.value() {
+            Node::Text(t) => {
+                inline_buf.push_styled_full(
+                    t.to_string(),
+                    bold,
+                    italic,
+                    Some(url.to_string()),
+                    color,
+                    no_underline,
+                );
+            }
+            Node::Element(el) => {
+                let tag = el.name().to_ascii_lowercase();
+                if matches!(
+                    tag.as_str(),
+                    "style" | "script" | "head" | "title" | "noscript" | "template" | "svg" | "img"
+                ) || is_hidden_element(el)
+                {
+                    continue;
+                }
+                if tag == "br" {
+                    inline_buf.push_styled_full(
+                        " ".to_string(),
+                        bold,
+                        italic,
+                        Some(url.to_string()),
+                        color,
+                        no_underline,
+                    );
+                    continue;
+                }
+                let st = parse_element_style(el);
+                let next_bold = bold || st.bold || matches!(tag.as_str(), "b" | "strong");
+                let next_italic = italic || matches!(tag.as_str(), "em" | "i");
+                let next_color = st.text_color.or(color);
+                push_inline_anchor_pieces(
+                    child,
+                    inline_buf,
+                    url,
+                    next_bold,
+                    next_italic,
+                    next_color,
+                    no_underline,
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -897,8 +1026,8 @@ fn handle_table_row(
         let mut cell_state = state;
         if let Node::Element(el) = cell.value() {
             let st = parse_element_style(el);
-            if st.align != TextAlign::Left {
-                cell_state.align = st.align;
+            if let Some(a) = st.align {
+                cell_state.align = a;
             }
             if st.bold {
                 cell_state.bold = true;
@@ -943,7 +1072,7 @@ fn handle_table_row(
     // Keep horizontal layout for compact 2–4 column rows (no nested Cards/Rows inside)
     let is_compact = rendered_cells.len() <= 4
         && rendered_cells.iter().all(|c| {
-            c.len() <= 3
+            c.len() <= 4
                 && !c
                     .iter()
                     .any(|b| matches!(b, RichBlock::Card { .. } | RichBlock::Row { .. }))
@@ -974,10 +1103,21 @@ fn is_bullet_marker_cell(blocks: &[RichBlock]) -> bool {
     }
 }
 
+fn parent_border_radius(node: NodeRef<'_, Node>) -> Option<f32> {
+    let parent = node.parent()?;
+    if let Node::Element(el) = parent.value() {
+        if matches!(el.name().to_ascii_lowercase().as_str(), "div" | "a") {
+            return parse_element_style(el).border_radius;
+        }
+    }
+    None
+}
+
 fn build_image_block(
     el: &Element,
     href: Option<String>,
     align: TextAlign,
+    parent_radius: Option<f32>,
     ctx: &mut WalkContext<'_>,
 ) -> Option<RichBlock> {
     let src = el.attr("src")?.trim().to_string();
@@ -1006,7 +1146,7 @@ fn build_image_block(
 
     let width = extract_dimension(el, "width");
     let height = extract_dimension(el, "height");
-    let el_align = parse_element_style(el).align;
+    let el_style = parse_element_style(el);
 
     Some(RichBlock::Image {
         source,
@@ -1014,11 +1154,8 @@ fn build_image_block(
         width,
         height,
         href,
-        align: if el_align != TextAlign::Left {
-            el_align
-        } else {
-            align
-        },
+        align: el_style.align.unwrap_or(align),
+        border_radius: el_style.border_radius.or(parent_radius),
     })
 }
 
@@ -1185,7 +1322,9 @@ fn parse_element_style(el: &Element) -> InlineStyle {
     }
     if !el.name().eq_ignore_ascii_case("table") {
         if let Some(align) = el.attr("align") {
-            st.align = parse_text_align(align);
+            if let Some(a) = parse_text_align(align) {
+                st.align = Some(a);
+            }
         }
     }
 
@@ -1234,13 +1373,28 @@ fn parse_element_style(el: &Element) -> InlineStyle {
                 }
                 "border-radius" => {
                     if let Some(first) = v.split_whitespace().next() {
-                        if let Some(px) = parse_px_number(first) {
+                        let first_lower = first.trim().to_ascii_lowercase();
+                        if first_lower == "50%" || first_lower == "100%" {
+                            st.border_radius = Some(9999.0);
+                        } else if let Some(px) = parse_px_number(first) {
                             st.border_radius = Some(px);
                         }
                     }
                 }
                 "text-align" => {
-                    st.align = parse_text_align(v);
+                    if let Some(a) = parse_text_align(v) {
+                        st.align = Some(a);
+                    }
+                }
+                "text-decoration" | "text-decoration-line" => {
+                    if v.to_ascii_lowercase().contains("none") {
+                        st.no_underline = true;
+                    }
+                }
+                "display" => {
+                    if v.trim().eq_ignore_ascii_case("block") {
+                        st.is_block = true;
+                    }
                 }
                 "font-weight" => {
                     let lower = v.to_ascii_lowercase();
@@ -1262,11 +1416,12 @@ fn parse_element_style(el: &Element) -> InlineStyle {
     st
 }
 
-fn parse_text_align(v: &str) -> TextAlign {
+fn parse_text_align(v: &str) -> Option<TextAlign> {
     match v.trim().to_ascii_lowercase().as_str() {
-        "center" => TextAlign::Center,
-        "right" | "end" => TextAlign::Right,
-        _ => TextAlign::Left,
+        "left" | "start" => Some(TextAlign::Left),
+        "center" => Some(TextAlign::Center),
+        "right" | "end" => Some(TextAlign::Right),
+        _ => None,
     }
 }
 
@@ -1318,9 +1473,39 @@ pub fn parse_css_color(raw: &str) -> Option<u32> {
     }
 }
 
-/// True if a container background color is a non-white / non-black shaded panel (or subtle card tint).
+/// True if a container background color is a non-white shaded panel (including dark footers/banners).
 fn is_distinct_card_bg(rgb: u32) -> bool {
-    rgb != 0xFFFFFF && rgb != 0x000000
+    rgb != 0xFFFFFF
+}
+
+/// True if an element is an outer email page/canvas wrapper rather than a content card.
+fn is_outer_email_wrapper(node: NodeRef<'_, Node>, el: &Element, style: &InlineStyle) -> bool {
+    if el
+        .attr("role")
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("article"))
+        || el
+            .attr("aria-roledescription")
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("email"))
+    {
+        return true;
+    }
+
+    if style.border_color.is_none() && style.border_radius.is_none() {
+        return node.descendants().skip(1).any(|d| match d.value() {
+            Node::Element(desc_el)
+                if matches!(
+                    desc_el.name().to_ascii_lowercase().as_str(),
+                    "table" | "div" | "td" | "section"
+                ) =>
+            {
+                let ds = parse_element_style(desc_el);
+                ds.bg_color.is_some() || ds.border_color.is_some()
+            }
+            _ => false,
+        });
+    }
+
+    false
 }
 
 /// Heuristic: does an `<a>` tag look like a styled CTA button (background color / border / padding / btn class)?

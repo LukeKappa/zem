@@ -519,6 +519,7 @@ fn render_rich_block(
             let fg = pick_legible_text_color(*text_color, bg_lum, theme.text_primary);
             let mut el = div()
                 .w_full()
+                .min_w_0()
                 .pt(px(4.))
                 .text_size(size)
                 .font_weight(FontWeight::SEMIBOLD)
@@ -541,6 +542,7 @@ fn render_rich_block(
             let fg = pick_legible_text_color(*text_color, bg_lum, theme.text_primary);
             let mut el = div()
                 .w_full()
+                .min_w_0()
                 .text_size(px(13.))
                 .line_height(px(20.))
                 .text_color(fg)
@@ -665,23 +667,36 @@ fn render_rich_block(
                 let link_fg = pick_legible_text_color(*text_color, bg_lum, theme.accent);
                 let hover_bg = theme.nav_hover;
                 align_h_flex(*align)
+                    .min_w_0()
                     .child(
                         h_flex()
                             .id(SharedString::from(format!("rich-link-{id_prefix}")))
+                            .min_w_0()
+                            .flex_shrink()
                             .px(px(6.))
                             .py(px(2.))
                             .gap(px(5.))
-                            .items_center()
+                            .items_start()
                             .rounded(theme.radius_sm)
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(move |_, _, _| {
                                 let _ = open::that(&target_url);
                             })
-                            .child(div().text_size(px(11.)).text_color(link_fg).child("↗"))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .pt(px(2.))
+                                    .text_size(px(11.))
+                                    .text_color(link_fg)
+                                    .child("↗"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink()
+                                    .min_w_0()
                                     .text_size(px(12.5))
+                                    .line_height(px(18.))
                                     .text_color(link_fg)
                                     .child(SharedString::from(label.clone())),
                             ),
@@ -696,7 +711,12 @@ fn render_rich_block(
             height,
             href,
             align,
+            border_radius,
         } => {
+            let img_radius = border_radius
+                .map(|r| px(r.min(999.0)))
+                .unwrap_or(theme.radius_sm);
+
             let render_sized_img = |el: Img| -> Img {
                 let el = match width {
                     Some(w) => el.w(px(w.clamp(12., 640.))),
@@ -706,6 +726,7 @@ fn render_rich_block(
                     Some(h) => el.h(px(h.clamp(12., 420.))),
                     None => el.max_h(px(420.)),
                 }
+                .rounded(img_radius)
                 .object_fit(ObjectFit::Contain)
             };
 
@@ -727,26 +748,24 @@ fn render_rich_block(
                     let box_el = wrap_clickable(
                         div()
                             .id(SharedString::from(format!("rich-img-{id_prefix}")))
-                            .py(px(2.))
-                            .rounded(theme.radius_sm)
+                            .rounded(img_radius)
                             .overflow_hidden()
                             .child(render_sized_img(img(image.clone()))),
                         href,
                     );
-                    align_h_flex(*align).child(box_el).into_any_element()
+                    align_h_flex(*align).py(px(2.)).child(box_el).into_any_element()
                 }
                 RichImageSource::Remote(url) => {
                     if show_remote_images {
                         let box_el = wrap_clickable(
                             div()
                                 .id(SharedString::from(format!("rich-img-{id_prefix}")))
-                                .py(px(2.))
-                                .rounded(theme.radius_sm)
+                                .rounded(img_radius)
                                 .overflow_hidden()
                                 .child(render_sized_img(img(SharedUri::from(url.clone())))),
                             href,
                         );
-                        align_h_flex(*align).child(box_el).into_any_element()
+                        align_h_flex(*align).py(px(2.)).child(box_el).into_any_element()
                     } else {
                         let alt_label: SharedString = if alt.trim().is_empty() {
                             "Blocked external image".into()
@@ -769,28 +788,55 @@ fn render_rich_block(
             }
         }
         RichBlock::Row { cells } => {
+            let is_compact_media_cell = |cell_blocks: &[RichBlock]| -> bool {
+                cell_blocks.len() == 1
+                    && match &cell_blocks[0] {
+                        RichBlock::Image {
+                            width: Some(w), ..
+                        } => *w <= 140.0,
+                        RichBlock::Paragraph { text, .. } => text.chars().count() <= 4,
+                        _ => false,
+                    }
+            };
+            let all_compact = cells.iter().all(|c| is_compact_media_cell(c));
+            let all_centered = cells.iter().all(|c| {
+                c.first().is_some_and(|b| {
+                    matches!(
+                        b,
+                        RichBlock::Image {
+                            align: TextAlign::Center,
+                            ..
+                        } | RichBlock::Paragraph {
+                            align: TextAlign::Center,
+                            ..
+                        } | RichBlock::Link {
+                            align: TextAlign::Center,
+                            ..
+                        } | RichBlock::Heading {
+                            align: TextAlign::Center,
+                            ..
+                        }
+                    )
+                })
+            });
             let has_multiline_text = cells.iter().any(|c| {
                 c.iter().any(|b| match b {
                     RichBlock::Paragraph { text, .. } | RichBlock::ListItem { text, .. } => {
                         text.len() > 48
                     }
+                    RichBlock::Link { label, .. } => label.len() > 48,
                     _ => false,
                 })
             });
-            let mut row = if has_multiline_text {
-                h_flex().w_full().items_start().gap(px(10.))
+            let mut row = if all_compact && all_centered {
+                h_flex().w_full().items_center().justify_center().gap(px(20.))
+            } else if has_multiline_text {
+                h_flex().w_full().items_start().gap(px(14.))
             } else {
-                h_flex().w_full().items_center().gap(px(10.))
+                h_flex().w_full().items_center().gap(px(12.))
             };
             for (c_idx, cell_blocks) in cells.iter().enumerate() {
-                let is_narrow_cell = cell_blocks.len() == 1
-                    && match &cell_blocks[0] {
-                        RichBlock::Image {
-                            width: Some(w), ..
-                        } => *w <= 48.0,
-                        RichBlock::Paragraph { text, .. } => text.chars().count() <= 4,
-                        _ => false,
-                    };
+                let is_narrow_cell = is_compact_media_cell(cell_blocks);
                 let mut col = if is_narrow_cell {
                     v_flex().flex_shrink_0().gap(px(4.))
                 } else {
@@ -826,6 +872,8 @@ fn render_rich_block(
 
             let mut card = v_flex()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .p(px(14.))
                 .gap(px(8.))
                 .rounded(px(*radius))
@@ -888,11 +936,13 @@ fn render_rich_text(
         if let Some(ref url) = span.link_url {
             let link_color = pick_legible_text_color(span.color, bg_lum, theme.accent);
             hs.color = Some(link_color);
-            hs.underline = Some(UnderlineStyle {
-                thickness: px(1.),
-                color: Some(link_color),
-                wavy: false,
-            });
+            if !span.no_underline {
+                hs.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(link_color),
+                    wavy: false,
+                });
+            }
             link_ranges.push(span.start..span.end);
             link_urls.push(url.clone());
         } else if let Some(c) = span.color {

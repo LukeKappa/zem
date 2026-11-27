@@ -255,3 +255,172 @@ fn css_color_parsing() {
     assert_eq!(parse_css_color("transparent"), None);
 }
 
+#[test]
+fn twitch_live_notification_layout_parsing() {
+    use zem::ui::rich_body::{RichBlock, RichDocument, RichEmailPayload, TextAlign};
+
+    let twitch_html = RichEmailPayload {
+        html: Some(
+            r#"<body style="background-color: #f6f6f6;">
+              <div role="article" aria-roledescription="email" style="background-color: #f6f6f6; text-align: center;">
+                <table width="100%" style="background-color: #ffffff; max-width: 600px;">
+                  <tbody>
+                    <tr>
+                      <td>
+                        <table style="background-color: #F0F0FF;" width="100%">
+                          <tbody>
+                            <tr>
+                              <td width="50%" style="text-align: left;" align="left">
+                                <a href="https://www.twitch.tv/kyl0_l"><img src="https://static-cdn.jtvnw.net/dartapi-assets/NGT-logoHeader.png" width="115" alt="Twitch"></a>
+                              </td>
+                              <td width="50%" style="text-align: right;" align="right">
+                                <p><a href="https://www.twitch.tv/settings" style="color: #1C1C23; text-decoration: underline;">My Account</a></p>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <table style="background-color: #F0F0FF; border-radius: 16px;" width="100%">
+                          <tbody>
+                            <tr>
+                              <td width="88" align="center" style="text-align: center;">
+                                <img src="https://static-cdn.jtvnw.net/jtv_user_pictures/avatar.png" width="88" style="border-radius: 100px;" alt="Kyl0_l">
+                              </td>
+                              <td align="left" style="text-align: left;">
+                                <p><a href="https://www.twitch.tv/kyl0_l" style="color: #1C1C23; display: block; text-decoration: none;"><span style="font-weight: 700;">Kyl0_l</span> <span>is live!</span></a></p>
+                                <p style="color: #4E4E61;"><a href="https://www.twitch.tv/kyl0_l" style="display: block; text-decoration: none; color: #4E4E61;">🔴 LIVE NOW: I am officially on your screen. You can either click this link or live with the FOMO.</a></p>
+                                <p style="color: #9146FF;"><a href="https://www.twitch.tv/kyl0_l" style="color: #9146FF; display: block; text-decoration: none;">Streaming <span style="font-weight: 700;">WARDOGS</span></a></p>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td align="center" style="text-align: center;">
+                        <table>
+                          <tbody>
+                            <tr>
+                              <td style="border-radius: 30px; background-color: #9146FF; border-color: #9146FF;" align="center">
+                                <a href="https://www.twitch.tv/kyl0_l" style="border-radius: 30px; color: #ffffff; background-color: #9146FF; border-color: #9146FF;"><span>Watch now <img src="https://static-cdn.jtvnw.net/dartapi-assets/NGT-icon-arrow-white-ltr.png" width="12"></span></a>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td align="center">
+                        <table style="background-color: #000000; border-radius: 16px;" width="100%">
+                          <tbody>
+                            <tr>
+                              <td align="center"><p style="color: #ffffff;">This email was sent by:</p></td>
+                            </tr>
+                            <tr>
+                              <td align="center"><a href="https://www.twitch.tv"><img src="https://static-cdn.jtvnw.net/dartapi-assets/NGT-logoFooterBlack.png" width="130" alt="Twitch"></a></td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td style="background-color: #F0F0FF;" align="center">
+                        <table width="100%">
+                          <tbody>
+                            <tr>
+                              <td width="33.3%" align="center" style="text-align: center;"><a href="https://x.com/Twitch"><img src="https://static-cdn.jtvnw.net/dartapi-assets/NGT-socialX-ice.png" width="34" alt="X"></a></td>
+                              <td width="33.3%" align="center" style="text-align: center;"><a href="https://facebook.com/Twitch"><img src="https://static-cdn.jtvnw.net/dartapi-assets/NGT-socialFacebook-ice.png" width="34" alt="Facebook"></a></td>
+                              <td width="33.3%" align="center" style="text-align: center;"><a href="https://instagram.com/twitch"><img src="https://static-cdn.jtvnw.net/dartapi-assets/NGT-socialInstagram-ice.png" width="34" alt="Instagram"></a></td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </body>"#.into(),
+        ),
+        text: None,
+        inline_images: vec![],
+    };
+
+    let doc = RichDocument::parse(&twitch_html.encode());
+
+    // Outer #f6f6f6 wrapper must NOT swallow the email as a single Card
+    assert!(!doc.blocks.iter().any(|b| matches!(b, RichBlock::Card { bg_color: Some(0xF6F6F6), .. })));
+
+    // Header #F0F0FF card: left-aligned logo + right-aligned My Account
+    let header_card = doc.blocks.iter().find_map(|b| match b {
+        RichBlock::Card { bg_color: Some(0xF0F0FF), children, .. }
+            if matches!(children.first(), Some(RichBlock::Row { cells }) if cells.len() == 2 && matches!(cells[0].first(), Some(RichBlock::Image { align: TextAlign::Left, .. }))) =>
+        {
+            Some(children)
+        }
+        _ => None,
+    }).expect("expected header #F0F0FF card with left-aligned logo");
+    if let RichBlock::Row { cells } = &header_card[0] {
+        assert!(matches!(cells[1].first(), Some(RichBlock::Paragraph { align: TextAlign::Right, .. })));
+    }
+
+    // Streamer #F0F0FF rounded card: 88px rounded avatar + 3 left-aligned inline-link Paragraphs
+    let streamer_card = doc.blocks.iter().find_map(|b| match b {
+        RichBlock::Card { bg_color: Some(0xF0F0FF), radius, children, .. } if (*radius - 16.0).abs() < 0.1 => Some(children),
+        _ => None,
+    }).expect("expected #F0F0FF streamer card with radius 16");
+    let RichBlock::Row { cells: streamer_cells } = &streamer_card[0] else {
+        panic!("expected Row inside streamer card");
+    };
+    assert_eq!(streamer_cells.len(), 2);
+    assert!(matches!(
+        streamer_cells[0].first(),
+        Some(RichBlock::Image { width: Some(w), border_radius: Some(r), .. }) if (*w - 88.0).abs() < 0.1 && (*r - 100.0).abs() < 0.1
+    ));
+    assert_eq!(streamer_cells[1].len(), 3);
+    assert!(matches!(
+        &streamer_cells[1][0],
+        RichBlock::Paragraph { text, spans, align: TextAlign::Left, .. }
+            if text == "Kyl0_l is live!"
+                && spans.iter().any(|s| s.bold && s.no_underline && s.link_url.is_some() && &text[s.start..s.end] == "Kyl0_l")
+    ));
+    assert!(matches!(
+        &streamer_cells[1][1],
+        RichBlock::Paragraph { text, spans, align: TextAlign::Left, .. }
+            if text.starts_with("🔴 LIVE NOW:")
+                && spans.iter().any(|s| s.no_underline && s.color == Some(0x4E4E61) && s.link_url.is_some())
+    ));
+    assert!(matches!(
+        &streamer_cells[1][2],
+        RichBlock::Paragraph { text, spans, align: TextAlign::Left, .. }
+            if text == "Streaming WARDOGS"
+                && spans.iter().any(|s| s.bold && s.no_underline && s.color == Some(0x9146FF) && &text[s.start..s.end] == "WARDOGS")
+    ));
+
+    // CTA button "Watch now" must NOT emit an orphaned 12px arrow Image
+    assert!(doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Link { label, is_button: true, bg_color: Some(0x9146FF), .. } if label == "Watch now"
+    )));
+    assert!(!doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Image { width: Some(w), .. } if (*w - 12.0).abs() < 0.1
+    )));
+
+    // Black #000000 rounded footer card must be preserved
+    assert!(doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Card { bg_color: Some(0x000000), radius, .. } if (*radius - 16.0).abs() < 0.1
+    )));
+
+    // Social bar #F0F0FF card with 3 centered 34px icons
+    assert!(doc.blocks.iter().any(|b| match b {
+        RichBlock::Card { bg_color: Some(0xF0F0FF), children, .. } => {
+            matches!(children.first(), Some(RichBlock::Row { cells }) if cells.len() == 3 && cells.iter().all(|c| matches!(c.first(), Some(RichBlock::Image { width: Some(w), align: TextAlign::Center, .. }) if (*w - 34.0).abs() < 0.1)))
+        }
+        _ => false,
+    }));
+}
+
