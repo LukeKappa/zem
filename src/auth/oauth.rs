@@ -91,9 +91,9 @@ pub async fn run_oauth_flow(
         auth_request = auth_request.add_scope(Scope::new(scope.to_string()));
     }
 
-    // Request offline access for refresh token
+    // Request offline access for refresh token and always show account picker when switching
     auth_request = auth_request.add_extra_param("access_type", "offline");
-    auth_request = auth_request.add_extra_param("prompt", "consent");
+    auth_request = auth_request.add_extra_param("prompt", "select_account consent");
 
     let (auth_url, csrf_token) = auth_request.set_pkce_challenge(pkce_challenge).url();
 

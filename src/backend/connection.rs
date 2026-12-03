@@ -108,7 +108,7 @@ pub fn build_imap_context(
     });
 
     let imap_ctx = ImapContextBuilder::new(account_config.clone(), imap_config)
-        .with_pool_size(2);
+        .with_pool_size(3);
     (imap_ctx, account_config)
 }
 
@@ -131,17 +131,60 @@ pub async fn build_smtp_backend(
         host: smtp_cfg.host.clone(),
         port: smtp_cfg.port,
         encryption: map_encryption(&smtp_cfg.encryption),
-        login,
+        login: login.clone(),
         auth: build_smtp_auth(config, &smtp_cfg.password_command, tokens),
         ..Default::default()
     });
 
     let smtp_ctx = SmtpContextBuilder::new(account_config.clone(), smtp_config);
-    match BackendBuilder::new(account_config, smtp_ctx).build().await {
+    match BackendBuilder::new(account_config.clone(), smtp_ctx).build().await {
         Ok(b) => Some(b),
-        Err(e) => {
+        Err(first_err) => {
+            // `email-lib` SMTP does not auto-refresh expired OAuth2 access tokens on 535,
+            // so refresh once via our OAuth helper and retry if a refresh_token is available.
+            if let (Some(oauth_cfg), Some(tok)) = (&config.oauth, tokens) {
+                if let Some(refresh_tok) = tok.refresh_token.as_deref().filter(|s| !s.is_empty()) {
+                    if let Ok(refreshed) = crate::auth::oauth::refresh_access_token(
+                        &oauth_cfg.client_id,
+                        &oauth_cfg.client_secret,
+                        &oauth_cfg.provider,
+                        refresh_tok,
+                        tok.email.clone().or_else(|| Some(login.clone())),
+                    )
+                    .await
+                    {
+                        let save_email = refreshed.email.clone().unwrap_or_else(|| login.clone());
+                        let save_copy = refreshed.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = crate::auth::token_store::save_tokens(&save_email, &save_copy);
+                        })
+                        .await;
+
+                        let retry_login = refreshed.email.clone().unwrap_or(login);
+                        let retry_cfg = Arc::new(LibSmtpConfig {
+                            host: smtp_cfg.host.clone(),
+                            port: smtp_cfg.port,
+                            encryption: map_encryption(&smtp_cfg.encryption),
+                            login: retry_login,
+                            auth: build_smtp_auth(config, &smtp_cfg.password_command, Some(&refreshed)),
+                            ..Default::default()
+                        });
+                        let retry_ctx = SmtpContextBuilder::new(account_config.clone(), retry_cfg);
+                        match BackendBuilder::new(account_config, retry_ctx).build().await {
+                            Ok(b) => return Some(b),
+                            Err(retry_err) => {
+                                let _ = event_tx.send(BackendEvent::Error(format!(
+                                    "SMTP connect failed (sending disabled): {retry_err:?}"
+                                )));
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+
             let _ = event_tx.send(BackendEvent::Error(format!(
-                "SMTP connect failed (sending disabled): {e}"
+                "SMTP connect failed (sending disabled): {first_err:?}"
             )));
             None
         }

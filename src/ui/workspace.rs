@@ -7,14 +7,15 @@ use crate::backend::worker::ENVELOPE_PAGE_SIZE;
 use crate::backend::{BackendCommand, BackendEvent, BackendService, EnvelopeSummary};
 use crate::config::Config;
 
-use super::theme::{Theme, ThemePreset};
+use super::keybinds::{KeybindAction, KeybindConfig};
+use super::theme::{Theme, ThemePreset, ThemesFile, sync_gpui_component_theme};
 
 /// Maximum number of full message bodies kept in RAM simultaneously (older ones remain in SQLite).
 const MAX_CACHED_BODIES: usize = 16;
 /// Maximum displayable raw body size kept in RAM per message (256 KiB).
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
-/// Top-level route in the FluxDown-style 48px Activity Rail.
+/// Top-level route in the 48px Activity Rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveRoute {
     Mail,
@@ -35,6 +36,7 @@ pub enum MailFilter {
 pub enum ActiveInput {
     None,
     Search,
+    FindInEmail,
     CommandPalette,
     ComposeTo,
     ComposeSubject,
@@ -45,10 +47,12 @@ pub enum ActiveInput {
 #[derive(Clone, Debug, Default)]
 pub struct ComposeState {
     pub open: bool,
+    pub session_id: u64,
     pub mode_title: String,
     pub to: String,
     pub subject: String,
     pub body: String,
+    pub error: Option<String>,
 }
 
 /// Central application workspace state shared by all GPUI views.
@@ -60,6 +64,7 @@ pub struct ComposeState {
 /// - Message bodies use a strict LRU cap (`MAX_CACHED_BODIES`) and size cap (`MAX_BODY_BYTES`).
 pub struct Workspace {
     pub config: Config,
+    pub persist_config: bool,
     pub cmd_tx: flume::Sender<BackendCommand>,
     pub theme: Theme,
 
@@ -67,13 +72,24 @@ pub struct Workspace {
     pub active_route: ActiveRoute,
     pub sidebar_collapsed: bool,
     pub active_input: ActiveInput,
+    pub input_selected_all: bool,
 
     // Connection & sync status
     pub connected: bool,
     pub is_demo_mode: bool,
+    pub syncing: bool,
+    pub oauth_in_progress: bool,
+    pub last_synced_epoch: Option<u64>,
     pub status_message: String,
     pub last_error: Option<String>,
     pub auth_status: Option<String>,
+
+    // Themes & Keybinds
+    pub themes_file: ThemesFile,
+    pub available_themes: Vec<Theme>,
+    pub keybinds: KeybindConfig,
+    pub recording_keybind: Option<KeybindAction>,
+    pub settings_notice: Option<String>,
 
     // Mail data (memory-bounded)
     pub folders: Vec<String>,
@@ -103,7 +119,14 @@ pub struct Workspace {
 
     // Search & filtering
     pub search_query: String,
+    pub search_results: Vec<(String, EnvelopeSummary)>,
+    pub search_results_query: String,
+    pub search_merged_envelopes: Vec<(String, EnvelopeSummary)>,
+    pub searching: bool,
+    search_debounce_gen: u64,
     pub filter: MailFilter,
+    pub email_find_open: bool,
+    pub email_find_query: String,
 
     // Overlays
     pub compose: ComposeState,
@@ -114,20 +137,36 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(config: Config, service: &BackendService) -> Self {
+        let themes_file = ThemesFile::load();
+        let available_themes = themes_file.all_themes();
+        let theme = themes_file.resolve_active();
+        let keybinds = KeybindConfig::load();
+
         let mut ws = Self {
             config,
+            persist_config: true,
             cmd_tx: service.cmd_tx.clone(),
-            theme: Theme::default(),
+            theme,
 
             active_route: ActiveRoute::Mail,
             sidebar_collapsed: false,
             active_input: ActiveInput::None,
+            input_selected_all: false,
 
             connected: false,
             is_demo_mode: true,
-            status_message: "Connecting to IMAP…".into(),
+            syncing: false,
+            oauth_in_progress: false,
+            last_synced_epoch: None,
+            status_message: "Connecting…".into(),
             last_error: None,
             auth_status: None,
+
+            themes_file,
+            available_themes,
+            keybinds,
+            recording_keybind: None,
+            settings_notice: None,
 
             folders: vec![
                 "INBOX".into(),
@@ -155,7 +194,14 @@ impl Workspace {
             starred_envelopes: Vec::new(),
 
             search_query: String::new(),
+            search_results: Vec::new(),
+            search_results_query: String::new(),
+            search_merged_envelopes: Vec::new(),
+            searching: false,
+            search_debounce_gen: 0,
             filter: MailFilter::All,
+            email_find_open: false,
+            email_find_query: String::new(),
 
             compose: ComposeState::default(),
             command_palette_open: false,
@@ -239,7 +285,7 @@ impl Workspace {
         self.cache_body(
             "INBOX".into(),
             "demo-1".into(),
-            "Hey Luke,\n\nThe new FluxDown-inspired shell looks super crisp. The 48px activity rail, recessed chrome surfaces, and hairline borders make the inbox feel genuinely native and calm.\n\n> Could we also support switching between Graphite, Default Dark, and Default Light right from the rail or settings?\n\nYes! Having live theme presets with the same three-layer surface hierarchy works great.\n\nLet me know once you've wired up your IMAP credentials in Settings — real mail will replace these preview messages automatically.\n\nBest,\nAlice".into(),
+            "Hey Luke,\n\nThe new shell looks super crisp. The 48px activity rail, recessed chrome surfaces, and hairline borders make the inbox feel genuinely native and calm.\n\n> Could we also support switching between Graphite, Default Dark, and Default Light right from Settings or themes.json?\n\nYes! Having live theme presets and custom JSON themes works great.\n\nLet me know once you've wired up your IMAP credentials in Settings — real mail will replace these preview messages automatically.\n\nBest,\nAlice".into(),
         );
         self.cache_body(
             "INBOX".into(),
@@ -288,6 +334,28 @@ impl Workspace {
         self.bodies.insert(key, body);
     }
 
+    fn reset_mailbox_state(&mut self) {
+        self.clear_active_envelopes();
+        self.bodies.clear();
+        self.body_lru.clear();
+        self.loading_body_uid = None;
+        self.selected_email_uid = None;
+        self.starred_uids.clear();
+        self.starred_envelopes.clear();
+        self.unread_counts.clear();
+        self.last_synced_epoch = None;
+        self.folders = vec!["INBOX".into()];
+        self.selected_folder = "INBOX".into();
+        self.email_find_open = false;
+        self.email_find_query.clear();
+        self.input_selected_all = false;
+        self.search_results.clear();
+        self.search_results_query.clear();
+        self.search_merged_envelopes.clear();
+        self.searching = false;
+        self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
+    }
+
     fn clear_active_envelopes(&mut self) {
         self.active_envelopes.clear();
         self.active_envelopes.shrink_to_fit();
@@ -334,21 +402,72 @@ impl Workspace {
         self.rebuild_visible_indices();
     }
 
+    /// Returns true if every whitespace-separated term in `query` matches
+    /// the envelope's subject, from, to, or optional body text (case-insensitive).
+    pub fn envelope_matches_query(
+        env: &EnvelopeSummary,
+        body: Option<&str>,
+        query: &str,
+    ) -> bool {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let subj = env.subject.to_lowercase();
+        let from = env.from.to_lowercase();
+        let to = env.to.to_lowercase();
+        let body_lower = body.map(|b| b.to_lowercase());
+
+        trimmed.split_whitespace().all(|raw_term| {
+            let term = raw_term.to_lowercase();
+            subj.contains(&term)
+                || from.contains(&term)
+                || to.contains(&term)
+                || body_lower.as_deref().is_some_and(|b| b.contains(&term))
+        })
+    }
+
     /// Recompute `visible_indices` ONLY when data, route, filter, or search query change.
     pub fn rebuild_visible_indices(&mut self) {
+        let trimmed_query = self.search_query.trim().to_string();
+        let filter = self.filter;
+        let starred_uids = &self.starred_uids;
+
+        if trimmed_query.is_empty() {
+            self.search_merged_envelopes.clear();
+            let source: &[EnvelopeSummary] = if self.active_route == ActiveRoute::Starred {
+                &self.starred_envelopes
+            } else {
+                &self.active_envelopes
+            };
+
+            self.visible_indices.clear();
+            self.visible_indices.reserve(source.len().min(256));
+
+            for (idx, env) in source.iter().enumerate() {
+                let filter_ok = match filter {
+                    MailFilter::All => true,
+                    MailFilter::Unread => !env.is_read,
+                    MailFilter::Starred => starred_uids.contains(&env.id),
+                };
+                if filter_ok {
+                    self.visible_indices.push(idx);
+                }
+            }
+            return;
+        }
+
+        let default_folder = self.selected_folder.clone();
         let source: &[EnvelopeSummary] = if self.active_route == ActiveRoute::Starred {
             &self.starred_envelopes
         } else {
             &self.active_envelopes
         };
-        let query = self.search_query.trim().to_lowercase();
-        let filter = self.filter;
-        let starred_uids = &self.starred_uids;
 
-        self.visible_indices.clear();
-        self.visible_indices.reserve(source.len().min(256));
+        let mut merged: Vec<(String, EnvelopeSummary)> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
 
-        for (idx, env) in source.iter().enumerate() {
+        for env in source {
             let filter_ok = match filter {
                 MailFilter::All => true,
                 MailFilter::Unread => !env.is_read,
@@ -357,16 +476,35 @@ impl Workspace {
             if !filter_ok {
                 continue;
             }
-            if !query.is_empty() {
-                let matched = env.subject.to_lowercase().contains(&query)
-                    || env.from.to_lowercase().contains(&query)
-                    || env.to.to_lowercase().contains(&query);
-                if !matched {
+            let body = self
+                .bodies
+                .get(&(default_folder.clone(), env.id.clone()))
+                .map(String::as_str);
+            if Self::envelope_matches_query(env, body, &trimmed_query)
+                && seen.insert((default_folder.clone(), env.id.clone()))
+            {
+                merged.push((default_folder.clone(), env.clone()));
+            }
+        }
+
+        if self.search_results_query.eq_ignore_ascii_case(&trimmed_query) {
+            for (folder, env) in &self.search_results {
+                let filter_ok = match filter {
+                    MailFilter::All => true,
+                    MailFilter::Unread => !env.is_read,
+                    MailFilter::Starred => starred_uids.contains(&env.id),
+                };
+                if !filter_ok {
                     continue;
                 }
+                if seen.insert((folder.clone(), env.id.clone())) {
+                    merged.push((folder.clone(), env.clone()));
+                }
             }
-            self.visible_indices.push(idx);
         }
+
+        self.search_merged_envelopes = merged;
+        self.visible_indices = (0..self.search_merged_envelopes.len()).collect();
     }
 
     /// Borrow the underlying slice for the current route without cloning.
@@ -382,13 +520,41 @@ impl Workspace {
     /// Borrow the envelope at visible row `visible_ix` in O(1) without cloning.
     #[inline]
     pub fn visible_envelope_at(&self, visible_ix: usize) -> Option<&EnvelopeSummary> {
+        if !self.search_query.trim().is_empty() {
+            return self
+                .search_merged_envelopes
+                .get(visible_ix)
+                .map(|(_, e)| e);
+        }
         let idx = *self.visible_indices.get(visible_ix)?;
         self.current_envelope_slice().get(idx)
     }
 
+    /// Borrow `(folder, envelope)` at visible row `visible_ix`.
+    #[inline]
+    pub fn visible_envelope_with_folder_at(
+        &self,
+        visible_ix: usize,
+    ) -> Option<(&str, &EnvelopeSummary)> {
+        if !self.search_query.trim().is_empty() {
+            return self
+                .search_merged_envelopes
+                .get(visible_ix)
+                .map(|(f, e)| (f.as_str(), e));
+        }
+        let idx = *self.visible_indices.get(visible_ix)?;
+        self.current_envelope_slice()
+            .get(idx)
+            .map(|e| (self.selected_folder.as_str(), e))
+    }
+
     #[inline]
     pub fn visible_count(&self) -> usize {
-        self.visible_indices.len()
+        if !self.search_query.trim().is_empty() {
+            self.search_merged_envelopes.len()
+        } else {
+            self.visible_indices.len()
+        }
     }
 
     // ── Backend event handling ────────────────────────────────────
@@ -396,10 +562,23 @@ impl Workspace {
     pub fn apply_backend_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
         match event {
             BackendEvent::ConnectionReady => {
+                if self.is_demo_mode {
+                    self.reset_mailbox_state();
+                    self.is_demo_mode = false;
+                }
                 self.connected = true;
                 self.last_error = None;
+                self.auth_status = None;
                 self.status_message = "Connected".into();
                 // Worker already emits FoldersLoaded after ConnectionReady; avoid duplicate fetches.
+            }
+            BackendEvent::SignedOut => {
+                self.connected = false;
+                self.syncing = false;
+                self.oauth_in_progress = false;
+                self.last_error = None;
+                self.auth_status = Some("Signed out.".into());
+                self.status_message = "Signed out".into();
             }
             BackendEvent::FoldersLoaded(folders) => {
                 if !folders.is_empty() {
@@ -413,6 +592,7 @@ impl Workspace {
                         self.is_demo_mode = false;
                     }
                     self.folders = folders;
+                    let prev_folder = self.selected_folder.clone();
                     if !self.folders.iter().any(|f| f == &self.selected_folder) {
                         self.selected_folder = self
                             .folders
@@ -421,12 +601,16 @@ impl Workspace {
                             .cloned()
                             .unwrap_or_else(|| self.folders[0].clone());
                     }
-                    let _ = self.cmd_tx.send(BackendCommand::ListEnvelopes {
-                        folder: self.selected_folder.clone(),
-                    });
+                    if !self.connected || self.selected_folder != prev_folder {
+                        let _ = self.cmd_tx.send(BackendCommand::ListEnvelopes {
+                            folder: self.selected_folder.clone(),
+                        });
+                    }
                 }
             }
             BackendEvent::EnvelopesLoaded { folder, envelopes } => {
+                self.syncing = false;
+                self.last_synced_epoch = Some(now_epoch_secs());
                 if self.is_demo_mode {
                     self.clear_active_envelopes();
                     self.bodies.clear();
@@ -440,6 +624,7 @@ impl Workspace {
                     // Discard stale responses from a previously selected folder to save RAM
                     let unread = envelopes.iter().filter(|e| !e.is_read).count();
                     self.unread_counts.insert(folder, unread);
+                    self.status_message = "Synced".into();
                     cx.notify();
                     return;
                 }
@@ -476,6 +661,8 @@ impl Workspace {
                         self.request_message_body(&folder, &uid);
                     }
                 }
+                self.syncing = false;
+                self.last_synced_epoch = Some(now_epoch_secs());
                 self.status_message = "Synced".into();
             }
             BackendEvent::EnvelopesPageLoaded {
@@ -502,6 +689,32 @@ impl Workspace {
                     self.loading_body_uid = None;
                 }
             }
+            BackendEvent::SearchResults {
+                query,
+                results,
+                from_server,
+            } => {
+                let active_search = self.search_query.trim();
+                let active_palette = self.command_palette_query.trim();
+                let matches_search =
+                    !active_search.is_empty() && query.eq_ignore_ascii_case(active_search);
+                let matches_palette = self.command_palette_open
+                    && !active_palette.is_empty()
+                    && query.eq_ignore_ascii_case(active_palette);
+
+                if matches_search || matches_palette || query.is_empty() {
+                    self.search_results = results;
+                    self.search_results_query = query;
+                    if from_server {
+                        self.searching = false;
+                    }
+                    if matches_search || active_search.is_empty() {
+                        self.rebuild_visible_indices();
+                    }
+                } else if from_server {
+                    self.searching = false;
+                }
+            }
             BackendEvent::EmailSent => {
                 self.status_message = "Email sent".into();
                 self.last_error = None;
@@ -514,7 +727,16 @@ impl Workspace {
             }
             BackendEvent::Error(err) => {
                 self.loading_more = false;
+                self.syncing = false;
                 self.last_error = Some(err);
+                if self
+                    .auth_status
+                    .as_deref()
+                    .map(|s| s.contains("connecting"))
+                    .unwrap_or(false)
+                {
+                    self.auth_status = None;
+                }
                 if !self.connected {
                     self.status_message = if self.is_demo_mode {
                         "Preview mode (configure IMAP in Settings)".into()
@@ -532,15 +754,29 @@ impl Workspace {
             AuthEvent::Status(msg) => {
                 self.auth_status = Some(msg);
             }
-            AuthEvent::Success { email } => {
-                self.config.update_account_email(&email);
-                self.auth_status = Some(format!("Signed in as {email} — connecting to IMAP…"));
+            AuthEvent::Success { email, tokens } => {
+                self.oauth_in_progress = false;
+                let switched = !self.config.account.email.eq_ignore_ascii_case(&email);
+                if self.persist_config {
+                    self.config.update_account_email(&email);
+                } else {
+                    self.config.apply_account_email(&email);
+                }
+                if switched || !self.connected || self.is_demo_mode {
+                    self.reset_mailbox_state();
+                    self.is_demo_mode = false;
+                    self.connected = false;
+                }
+                self.syncing = true;
                 self.last_error = None;
-                let _ = self
-                    .cmd_tx
-                    .send(BackendCommand::UpdateConfig(self.config.clone()));
+                self.auth_status = Some(format!("Signed in as {email} — connecting…"));
+                let _ = self.cmd_tx.send(BackendCommand::SwitchAccount {
+                    config: self.config.clone(),
+                    tokens,
+                });
             }
             AuthEvent::Failed(err) => {
+                self.oauth_in_progress = false;
                 self.auth_status = Some(format!("OAuth failed: {err}"));
             }
         }
@@ -555,6 +791,31 @@ impl Workspace {
             .iter()
             .find(|e| &e.id == uid)
             .or_else(|| self.starred_envelopes.iter().find(|e| &e.id == uid))
+            .or_else(|| {
+                self.search_merged_envelopes
+                    .iter()
+                    .find(|(_, e)| &e.id == uid)
+                    .map(|(_, e)| e)
+            })
+            .or_else(|| {
+                self.search_results
+                    .iter()
+                    .find(|(_, e)| &e.id == uid)
+                    .map(|(_, e)| e)
+            })
+    }
+
+    pub fn cached_body(&self, folder: &str, uid: &str) -> Option<&str> {
+        self.bodies
+            .get(&(folder.to_string(), uid.to_string()))
+            .map(String::as_str)
+    }
+
+    pub fn cached_body_any_folder(&self, uid: &str) -> Option<&str> {
+        self.bodies
+            .iter()
+            .find(|((_, id), _)| id == uid)
+            .map(|(_, b)| b.as_str())
     }
 
     pub fn selected_body(&self) -> Option<&String> {
@@ -592,12 +853,164 @@ impl Workspace {
     }
 
     pub fn set_theme(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
-        self.theme = Theme::from_preset(preset);
-        cx.notify();
+        self.select_theme_by_name(preset.name(), cx);
+    }
+
+    pub fn select_theme_by_name(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(found) = self
+            .available_themes
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .cloned()
+        {
+            self.theme = found.clone();
+            self.themes_file.active_theme = found.name;
+            sync_gpui_component_theme(&self.theme, cx);
+            if self.persist_config {
+                let _ = self.themes_file.save();
+            }
+            cx.notify();
+        }
     }
 
     pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        self.set_theme(self.theme.preset.next(), cx);
+        if self.available_themes.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .available_themes
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(&self.theme.name))
+            .unwrap_or(0);
+        let next = self.available_themes[(cur_idx + 1) % self.available_themes.len()].clone();
+        self.theme = next.clone();
+        self.themes_file.active_theme = next.name;
+        sync_gpui_component_theme(&self.theme, cx);
+        if self.persist_config {
+            let _ = self.themes_file.save();
+        }
+        cx.notify();
+    }
+
+    pub fn reload_themes(&mut self, cx: &mut Context<Self>) {
+        self.themes_file = ThemesFile::load();
+        self.available_themes = self.themes_file.all_themes();
+        self.theme = self.themes_file.resolve_active();
+        sync_gpui_component_theme(&self.theme, cx);
+        self.settings_notice = Some(format!("Reloaded themes ({})", self.theme.name));
+        cx.notify();
+    }
+
+    pub fn open_themes_file(&mut self, cx: &mut Context<Self>) {
+        let path = ThemesFile::path();
+        if !path.exists() {
+            let _ = self.themes_file.save();
+        }
+        if let Err(e) = open::that(&path) {
+            self.settings_notice = Some(format!("Could not open {}: {e}", path.display()));
+        } else {
+            self.settings_notice = Some("Opened themes.json — click Reload after editing.".into());
+        }
+        cx.notify();
+    }
+
+    pub fn start_recording_keybind(&mut self, action: KeybindAction, cx: &mut Context<Self>) {
+        self.recording_keybind = Some(action);
+        self.active_input = ActiveInput::None;
+        self.settings_notice = Some(format!(
+            "Press a key combination for \"{}\" (Esc to cancel)…",
+            action.label()
+        ));
+        cx.notify();
+    }
+
+    pub fn finish_recording_keybind(&mut self, spec: String, cx: &mut Context<Self>) {
+        if let Some(action) = self.recording_keybind.take() {
+            self.keybinds.set_binding(action, spec);
+            let save_res = if self.persist_config {
+                self.keybinds.save()
+            } else {
+                Ok(())
+            };
+            match save_res {
+                Ok(()) => {
+                    self.settings_notice = Some(format!(
+                        "Saved \"{}\" → {}",
+                        action.label(),
+                        self.keybinds.display_shortcut(action)
+                    ));
+                }
+                Err(e) => {
+                    self.settings_notice = Some(format!("Failed to save keybinds.json: {e}"));
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn reload_keybinds(&mut self, cx: &mut Context<Self>) {
+        self.keybinds = KeybindConfig::load();
+        self.recording_keybind = None;
+        self.settings_notice = Some("Reloaded keybinds.json".into());
+        cx.notify();
+    }
+
+    pub fn reset_keybinds(&mut self, cx: &mut Context<Self>) {
+        self.keybinds.reset_defaults();
+        self.recording_keybind = None;
+        if self.persist_config {
+            let _ = self.keybinds.save();
+        }
+        self.settings_notice = Some("Reset keybinds to defaults".into());
+        cx.notify();
+    }
+
+    pub fn open_keybinds_file(&mut self, cx: &mut Context<Self>) {
+        let path = KeybindConfig::path();
+        if !path.exists() {
+            let _ = self.keybinds.save();
+        }
+        if let Err(e) = open::that(&path) {
+            self.settings_notice = Some(format!("Could not open {}: {e}", path.display()));
+        } else {
+            self.settings_notice = Some("Opened keybinds.json — click Reload after editing.".into());
+        }
+        cx.notify();
+    }
+
+    pub fn open_context_find(&mut self, cx: &mut Context<Self>) {
+        self.input_selected_all = false;
+        if self.active_route != ActiveRoute::Settings && self.selected_email_uid.is_some() {
+            self.email_find_open = true;
+            self.active_input = ActiveInput::FindInEmail;
+        } else {
+            self.email_find_open = false;
+            self.active_input = ActiveInput::Search;
+            if self.active_route == ActiveRoute::Settings {
+                self.active_route = ActiveRoute::Mail;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_email_find(&mut self, cx: &mut Context<Self>) {
+        self.email_find_open = false;
+        self.email_find_query.clear();
+        self.input_selected_all = false;
+        if self.active_input == ActiveInput::FindInEmail {
+            self.active_input = ActiveInput::None;
+        }
+        cx.notify();
+    }
+
+    pub fn open_global_search(&mut self, cx: &mut Context<Self>) {
+        self.email_find_open = false;
+        self.input_selected_all = false;
+        self.active_input = ActiveInput::Search;
+        if self.active_route == ActiveRoute::Settings {
+            self.active_route = ActiveRoute::Mail;
+        }
+        cx.notify();
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -607,6 +1020,8 @@ impl Workspace {
 
     pub fn select_folder(&mut self, folder: String, cx: &mut Context<Self>) {
         self.active_route = ActiveRoute::Mail;
+        self.email_find_open = false;
+        self.email_find_query.clear();
         if self.selected_folder != folder {
             self.selected_folder = folder.clone();
             self.selected_email_uid = None;
@@ -641,25 +1056,153 @@ impl Workspace {
     }
 
     pub fn select_email(&mut self, uid: String, cx: &mut Context<Self>) {
+        let folder = self.selected_folder.clone();
+        self.select_email_in_folder(folder, uid, cx);
+    }
+
+    pub fn select_email_in_folder(
+        &mut self,
+        folder: String,
+        uid: String,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_email_uid = Some(uid.clone());
         let mut marked_read = false;
-        if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
-            if !env.is_read {
+        if folder == self.selected_folder {
+            if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+                if !env.is_read {
+                    env.is_read = true;
+                    marked_read = true;
+                }
+            }
+        }
+        for (f, env) in &mut self.search_merged_envelopes {
+            if f == &folder && env.id == uid && !env.is_read {
+                env.is_read = true;
+                marked_read = true;
+            }
+        }
+        for (f, env) in &mut self.search_results {
+            if f == &folder && env.id == uid && !env.is_read {
                 env.is_read = true;
                 marked_read = true;
             }
         }
         if marked_read {
+            if folder == self.selected_folder {
+                let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
+                self.unread_counts.insert(folder.clone(), unread);
+            }
+            if self.filter == MailFilter::Unread {
+                self.rebuild_visible_indices();
+            }
+            if !self.is_demo_mode {
+                let _ = self.cmd_tx.send(BackendCommand::SetRead {
+                    folder: folder.clone(),
+                    uid: uid.clone(),
+                    is_read: true,
+                });
+            }
+        }
+        self.request_message_body(&folder, &uid);
+        cx.notify();
+    }
+
+    pub fn open_search_result_email(
+        &mut self,
+        folder: String,
+        envelope: EnvelopeSummary,
+        cx: &mut Context<Self>,
+    ) {
+        let uid = envelope.id.clone();
+        self.active_route = ActiveRoute::Mail;
+        self.email_find_open = false;
+        self.email_find_query.clear();
+        if !self
+            .search_results
+            .iter()
+            .any(|(f, e)| f == &folder && e.id == uid)
+        {
+            self.search_results.insert(0, (folder.clone(), envelope));
+        }
+        self.select_email_in_folder(folder, uid, cx);
+    }
+
+    pub fn selected_visible_index(&self) -> Option<usize> {
+        let uid = self.selected_email_uid.as_deref()?;
+        if !self.search_query.trim().is_empty() {
+            return self
+                .search_merged_envelopes
+                .iter()
+                .position(|(_, e)| e.id == uid);
+        }
+        let slice = self.current_envelope_slice();
+        self.visible_indices
+            .iter()
+            .position(|&idx| slice.get(idx).is_some_and(|e| e.id == uid))
+    }
+
+    pub fn select_next_email(&mut self, cx: &mut Context<Self>) {
+        let len = self.visible_count();
+        if len == 0 {
+            return;
+        }
+        let next_ix = match self.selected_visible_index() {
+            Some(cur) => (cur + 1).min(len - 1),
+            None => 0,
+        };
+        if let Some(uid) = self.visible_envelope_at(next_ix).map(|e| e.id.clone()) {
+            self.select_email(uid, cx);
+        }
+    }
+
+    pub fn select_prev_email(&mut self, cx: &mut Context<Self>) {
+        let len = self.visible_count();
+        if len == 0 {
+            return;
+        }
+        let prev_ix = match self.selected_visible_index() {
+            Some(cur) => cur.saturating_sub(1),
+            None => 0,
+        };
+        if let Some(uid) = self.visible_envelope_at(prev_ix).map(|e| e.id.clone()) {
+            self.select_email(uid, cx);
+        }
+    }
+
+    pub fn toggle_read_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.selected_email_uid.clone() else {
+            return;
+        };
+        let mut new_read = None;
+        if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+            env.is_read = !env.is_read;
+            new_read = Some(env.is_read);
+        }
+        if let Some(is_read) = new_read {
+            if let Some(env) = self.starred_envelopes.iter_mut().find(|e| e.id == uid) {
+                env.is_read = is_read;
+            }
             let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
             self.unread_counts
                 .insert(self.selected_folder.clone(), unread);
             if self.filter == MailFilter::Unread {
                 self.rebuild_visible_indices();
             }
+            if !self.is_demo_mode {
+                let _ = self.cmd_tx.send(BackendCommand::SetRead {
+                    folder: self.selected_folder.clone(),
+                    uid,
+                    is_read,
+                });
+            }
+            self.status_message = if is_read {
+                "Marked as read".into()
+            } else {
+                "Marked as unread".into()
+            };
+            cx.notify();
         }
-        let folder = self.selected_folder.clone();
-        self.request_message_body(&folder, &uid);
-        cx.notify();
     }
 
     fn request_message_body(&mut self, folder: &str, uid: &str) {
@@ -702,14 +1245,111 @@ impl Workspace {
     }
 
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
-        if !self.search_query.is_empty() {
+        if !self.search_query.is_empty() || !self.search_results.is_empty() || self.searching {
             self.search_query.clear();
+            self.search_results.clear();
+            self.search_results_query.clear();
+            self.search_merged_envelopes.clear();
+            self.searching = false;
+            if self.active_input == ActiveInput::Search {
+                self.input_selected_all = false;
+            }
+            self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
             self.rebuild_visible_indices();
             cx.notify();
         }
     }
 
+    pub fn trigger_backend_search(
+        &mut self,
+        query: String,
+        search_server: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            self.search_results.clear();
+            self.search_results_query.clear();
+            self.searching = false;
+            self.rebuild_visible_indices();
+            cx.notify();
+            return;
+        }
+        if self.is_demo_mode {
+            return;
+        }
+        if search_server {
+            self.searching = true;
+        }
+        let _ = self.cmd_tx.send(BackendCommand::SearchEmails {
+            folder: self.selected_folder.clone(),
+            query: trimmed,
+            search_server,
+        });
+        cx.notify();
+    }
+
+    fn schedule_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let trimmed = query.trim().to_string();
+        self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
+        let generation = self.search_debounce_gen;
+
+        if trimmed.is_empty() {
+            self.search_results.clear();
+            self.search_results_query.clear();
+            self.searching = false;
+            self.rebuild_visible_indices();
+            return;
+        }
+        if self.is_demo_mode {
+            return;
+        }
+
+        // Immediate SQLite cache search across all cached folders + message bodies
+        let _ = self.cmd_tx.send(BackendCommand::SearchEmails {
+            folder: self.selected_folder.clone(),
+            query: trimmed.clone(),
+            search_server: false,
+        });
+
+        // Debounced live IMAP search for queries >= 2 chars
+        if trimmed.len() >= 2 {
+            let folder = self.selected_folder.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(350))
+                    .await;
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.search_debounce_gen == generation && !ws.is_demo_mode {
+                        ws.searching = true;
+                        let _ = ws.cmd_tx.send(BackendCommand::SearchEmails {
+                            folder,
+                            query: trimmed,
+                            search_server: true,
+                        });
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn submit_search(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
+        let query = self.search_query.clone();
+        self.trigger_backend_search(query, true, cx);
+        if let Some((folder, uid)) = self
+            .visible_envelope_with_folder_at(0)
+            .map(|(f, e)| (f.to_string(), e.id.clone()))
+        {
+            self.select_email_in_folder(folder, uid, cx);
+        }
+    }
+
     pub fn force_sync(&mut self, cx: &mut Context<Self>) {
+        self.syncing = true;
+        self.last_error = None;
         self.status_message = "Syncing…".into();
         let _ = self.cmd_tx.send(BackendCommand::ForceSync);
         cx.notify();
@@ -725,6 +1365,7 @@ impl Workspace {
         let Some(uid) = self.selected_email_uid.clone() else {
             return;
         };
+        let prev_vis_idx = self.selected_visible_index().unwrap_or(0);
         let folder = self.selected_folder.clone();
         self.active_envelopes.retain(|e| e.id != uid);
         self.active_uid_set.remove(&uid);
@@ -732,9 +1373,13 @@ impl Workspace {
         let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
         self.unread_counts.insert(folder.clone(), unread);
         self.rebuild_visible_indices();
-        self.selected_email_uid = self
-            .visible_envelope_at(0)
+        let next_uid = next_index_after_removal(prev_vis_idx, self.visible_count())
+            .and_then(|ix| self.visible_envelope_at(ix))
             .map(|e| e.id.clone());
+        self.selected_email_uid = next_uid.clone();
+        if let Some(ref next) = next_uid {
+            self.request_message_body(&folder, next);
+        }
         if !self.is_demo_mode {
             let _ = self.cmd_tx.send(BackendCommand::Archive { folder, uid });
         }
@@ -746,6 +1391,7 @@ impl Workspace {
         let Some(uid) = self.selected_email_uid.clone() else {
             return;
         };
+        let prev_vis_idx = self.selected_visible_index().unwrap_or(0);
         let folder = self.selected_folder.clone();
         self.active_envelopes.retain(|e| e.id != uid);
         self.active_uid_set.remove(&uid);
@@ -753,9 +1399,13 @@ impl Workspace {
         let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
         self.unread_counts.insert(folder.clone(), unread);
         self.rebuild_visible_indices();
-        self.selected_email_uid = self
-            .visible_envelope_at(0)
+        let next_uid = next_index_after_removal(prev_vis_idx, self.visible_count())
+            .and_then(|ix| self.visible_envelope_at(ix))
             .map(|e| e.id.clone());
+        self.selected_email_uid = next_uid.clone();
+        if let Some(ref next) = next_uid {
+            self.request_message_body(&folder, next);
+        }
         if !self.is_demo_mode {
             let _ = self.cmd_tx.send(BackendCommand::Delete { folder, uid });
         }
@@ -764,14 +1414,19 @@ impl Workspace {
     }
 
     pub fn open_compose(&mut self, cx: &mut Context<Self>) {
+        let next_session = self.compose.session_id.wrapping_add(1);
         self.compose = ComposeState {
             open: true,
+            session_id: next_session,
             mode_title: "New Message".into(),
             to: String::new(),
             subject: String::new(),
             body: String::new(),
+            error: None,
         };
         self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.input_selected_all = false;
         self.active_input = ActiveInput::ComposeTo;
         cx.notify();
     }
@@ -781,12 +1436,25 @@ impl Workspace {
             return;
         };
         let target = if !env.reply_to.is_empty() {
-            env.reply_to.clone()
+            extract_email_address(&env.reply_to)
         } else {
             extract_email_address(&env.from)
         };
-        let to = if reply_all && !env.cc.is_empty() {
-            format!("{target}, {}", env.cc)
+        let to = if reply_all {
+            let self_addr = self.config.account.email.trim().to_ascii_lowercase();
+            let mut seen = HashSet::new();
+            let mut addrs = Vec::new();
+            if !target.is_empty() && seen.insert(target.to_ascii_lowercase()) {
+                addrs.push(target);
+            }
+            for raw in env.to.split(',').chain(env.cc.split(',')) {
+                let addr = extract_email_address(raw);
+                let lower = addr.to_ascii_lowercase();
+                if !addr.is_empty() && lower != self_addr && seen.insert(lower) {
+                    addrs.push(addr);
+                }
+            }
+            addrs.join(", ")
         } else {
             target
         };
@@ -795,8 +1463,10 @@ impl Workspace {
         } else {
             format!("Re: {}", env.subject)
         };
+        let next_session = self.compose.session_id.wrapping_add(1);
         self.compose = ComposeState {
             open: true,
+            session_id: next_session,
             mode_title: if reply_all {
                 "Reply All".into()
             } else {
@@ -805,7 +1475,11 @@ impl Workspace {
             to,
             subject,
             body: String::new(),
+            error: None,
         };
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.input_selected_all = false;
         self.active_input = ActiveInput::ComposeBody;
         cx.notify();
     }
@@ -820,22 +1494,27 @@ impl Workspace {
         } else {
             format!("Fwd: {}", env.subject)
         };
+        let next_session = self.compose.session_id.wrapping_add(1);
         self.compose = ComposeState {
             open: true,
+            session_id: next_session,
             mode_title: "Forward Message".into(),
             to: String::new(),
             subject,
-            body: format!(
-                "\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\n\n{}",
-                env.from, env.date, env.subject, original
-            ),
+            body: format_forward_body(&env.from, &env.date, &env.subject, &original),
+            error: None,
         };
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.input_selected_all = false;
         self.active_input = ActiveInput::ComposeTo;
         cx.notify();
     }
 
     pub fn close_compose(&mut self, cx: &mut Context<Self>) {
         self.compose.open = false;
+        self.compose.error = None;
+        self.input_selected_all = false;
         if matches!(
             self.active_input,
             ActiveInput::ComposeTo | ActiveInput::ComposeSubject | ActiveInput::ComposeBody
@@ -848,11 +1527,18 @@ impl Workspace {
     pub fn send_compose(&mut self, cx: &mut Context<Self>) {
         let to = self.compose.to.trim().to_string();
         if to.is_empty() {
-            self.last_error = Some("Recipient (To) cannot be empty".into());
+            self.compose.error = Some("Please enter at least one recipient.".into());
+            self.active_input = ActiveInput::ComposeTo;
             cx.notify();
             return;
         }
-        let from = self.config.account.email.clone();
+        let from = self.config.account.email.trim().to_string();
+        if from.is_empty() {
+            self.compose.error = Some("Please sign in before sending.".into());
+            cx.notify();
+            return;
+        }
+        self.compose.error = None;
         let subject = self.compose.subject.clone();
         let body = self.compose.body.clone();
         let _ = self.cmd_tx.send(BackendCommand::SendEmail {
@@ -869,12 +1555,17 @@ impl Workspace {
 
     pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
         self.command_palette_open = !self.command_palette_open;
+        self.input_selected_all = false;
         if self.command_palette_open {
             self.command_palette_query.clear();
             self.command_palette_index = 0;
             self.active_input = ActiveInput::CommandPalette;
         } else if self.active_input == ActiveInput::CommandPalette {
-            self.active_input = ActiveInput::None;
+            self.active_input = if self.compose.open {
+                ActiveInput::ComposeBody
+            } else {
+                ActiveInput::None
+            };
         }
         cx.notify();
     }
@@ -926,6 +1617,7 @@ impl Workspace {
 
         match AuthService::start(&self.config) {
             Some(auth) => {
+                self.oauth_in_progress = true;
                 self.last_error = None;
                 self.auth_status = Some("Opening browser for Google sign-in…".into());
                 let rx = auth.event_rx;
@@ -951,12 +1643,22 @@ impl Workspace {
 
     pub fn sign_out_oauth(&mut self, cx: &mut Context<Self>) {
         let email = self.config.account.email.clone();
-        std::thread::spawn(move || {
-            crate::auth::token_store::clear_tokens(&email);
-        });
+        if self.config.has_valid_oauth() {
+            if self.persist_config {
+                self.config.clear_account();
+            } else {
+                self.config.clear_account_fields();
+            }
+        }
         self.connected = false;
-        self.auth_status = Some("Signed out — stored OAuth tokens cleared.".into());
+        self.is_demo_mode = false;
+        self.syncing = false;
+        self.oauth_in_progress = false;
+        self.last_error = None;
+        self.reset_mailbox_state();
+        self.auth_status = Some("Signing out…".into());
         self.status_message = "Signed out".into();
+        let _ = self.cmd_tx.send(BackendCommand::SignOut { email });
         cx.notify();
     }
 
@@ -968,17 +1670,134 @@ impl Workspace {
         }
     }
 
+    pub fn active_input_text(&self) -> Option<&str> {
+        match self.active_input {
+            ActiveInput::Search => Some(&self.search_query),
+            ActiveInput::FindInEmail => Some(&self.email_find_query),
+            ActiveInput::CommandPalette => Some(&self.command_palette_query),
+            ActiveInput::ComposeTo => Some(&self.compose.to),
+            ActiveInput::ComposeSubject => Some(&self.compose.subject),
+            ActiveInput::ComposeBody => Some(&self.compose.body),
+            ActiveInput::None => None,
+        }
+    }
+
+    pub fn handle_select_all(&mut self, cx: &mut Context<Self>) {
+        if self.active_input != ActiveInput::None
+            && self.active_input_text().is_some_and(|t| !t.is_empty())
+        {
+            self.input_selected_all = true;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_input_selection(&mut self, cx: &mut Context<Self>) {
+        if self.input_selected_all {
+            self.input_selected_all = false;
+            cx.notify();
+        }
+    }
+
+    fn clear_active_input_text(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.active_input {
+            ActiveInput::Search => {
+                self.search_query.clear();
+                self.rebuild_visible_indices();
+                self.schedule_search(String::new(), cx);
+                true
+            }
+            ActiveInput::FindInEmail => {
+                self.email_find_query.clear();
+                true
+            }
+            ActiveInput::CommandPalette => {
+                self.command_palette_query.clear();
+                self.command_palette_index = 0;
+                self.schedule_search(String::new(), cx);
+                true
+            }
+            ActiveInput::ComposeTo => {
+                self.compose.to.clear();
+                self.compose.error = None;
+                true
+            }
+            ActiveInput::ComposeSubject => {
+                self.compose.subject.clear();
+                true
+            }
+            ActiveInput::ComposeBody => {
+                self.compose.body.clear();
+                true
+            }
+            ActiveInput::None => false,
+        }
+    }
+
+    pub fn handle_delete_key(&mut self, cx: &mut Context<Self>) {
+        if self.input_selected_all {
+            self.input_selected_all = false;
+            if self.clear_active_input_text(cx) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn handle_cut(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        if !self.input_selected_all {
+            return None;
+        }
+        let text = self.active_input_text()?.to_string();
+        self.input_selected_all = false;
+        self.clear_active_input_text(cx);
+        cx.notify();
+        Some(text)
+    }
+
+    pub fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.search_query == query {
+            return;
+        }
+        self.search_query = query.clone();
+        self.rebuild_visible_indices();
+        self.schedule_search(query, cx);
+        cx.notify();
+    }
+
+    pub fn set_command_palette_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.command_palette_query == query {
+            return;
+        }
+        self.command_palette_query = query.clone();
+        self.command_palette_index = 0;
+        self.schedule_search(query, cx);
+        cx.notify();
+    }
+
     pub fn handle_text_input(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.input_selected_all {
+            self.input_selected_all = false;
+            let _ = self.clear_active_input_text(cx);
+        }
         match self.active_input {
             ActiveInput::Search => {
                 self.search_query.push_str(text);
                 self.rebuild_visible_indices();
+                let q = self.search_query.clone();
+                self.schedule_search(q, cx);
+            }
+            ActiveInput::FindInEmail => {
+                self.email_find_query.push_str(text);
             }
             ActiveInput::CommandPalette => {
                 self.command_palette_query.push_str(text);
                 self.command_palette_index = 0;
+                let q = self.command_palette_query.clone();
+                self.schedule_search(q, cx);
             }
-            ActiveInput::ComposeTo => self.compose.to.push_str(text),
+            ActiveInput::ComposeTo => {
+                self.compose.to.push_str(text);
+                self.compose.error = None;
+            }
             ActiveInput::ComposeSubject => self.compose.subject.push_str(text),
             ActiveInput::ComposeBody => self.compose.body.push_str(text),
             ActiveInput::None => return,
@@ -987,17 +1806,32 @@ impl Workspace {
     }
 
     pub fn handle_backspace(&mut self, cx: &mut Context<Self>) {
+        if self.input_selected_all {
+            self.input_selected_all = false;
+            if self.clear_active_input_text(cx) {
+                cx.notify();
+            }
+            return;
+        }
         match self.active_input {
             ActiveInput::Search => {
                 self.search_query.pop();
                 self.rebuild_visible_indices();
+                let q = self.search_query.clone();
+                self.schedule_search(q, cx);
+            }
+            ActiveInput::FindInEmail => {
+                self.email_find_query.pop();
             }
             ActiveInput::CommandPalette => {
                 self.command_palette_query.pop();
                 self.command_palette_index = 0;
+                let q = self.command_palette_query.clone();
+                self.schedule_search(q, cx);
             }
             ActiveInput::ComposeTo => {
                 self.compose.to.pop();
+                self.compose.error = None;
             }
             ActiveInput::ComposeSubject => {
                 self.compose.subject.pop();
@@ -1008,6 +1842,285 @@ impl Workspace {
             ActiveInput::None => return,
         }
         cx.notify();
+    }
+
+    pub fn handle_delete_word(&mut self, cx: &mut Context<Self>) {
+        if self.input_selected_all {
+            self.input_selected_all = false;
+            if self.clear_active_input_text(cx) {
+                cx.notify();
+            }
+            return;
+        }
+        let target = match self.active_input {
+            ActiveInput::Search => &mut self.search_query,
+            ActiveInput::FindInEmail => &mut self.email_find_query,
+            ActiveInput::CommandPalette => &mut self.command_palette_query,
+            ActiveInput::ComposeTo => {
+                self.compose.error = None;
+                &mut self.compose.to
+            }
+            ActiveInput::ComposeSubject => &mut self.compose.subject,
+            ActiveInput::ComposeBody => &mut self.compose.body,
+            ActiveInput::None => return,
+        };
+        while target.ends_with(|c: char| c.is_whitespace()) {
+            target.pop();
+        }
+        while target.ends_with(|c: char| !c.is_whitespace()) {
+            target.pop();
+        }
+        match self.active_input {
+            ActiveInput::Search => {
+                self.rebuild_visible_indices();
+                let q = self.search_query.clone();
+                self.schedule_search(q, cx);
+            }
+            ActiveInput::CommandPalette => {
+                self.command_palette_index = 0;
+                let q = self.command_palette_query.clone();
+                self.schedule_search(q, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+}
+
+/// Current UNIX epoch timestamp in seconds.
+pub fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Format clickable status-bar sync state (`Syncing…`, `Synced (just now)`, `Synced (3 mins ago)`, etc.).
+pub fn format_sync_status(
+    syncing: bool,
+    last_synced_secs_ago: Option<u64>,
+    error: Option<&str>,
+) -> String {
+    if let Some(err) = error {
+        return truncate_ellipsis(err, 42);
+    }
+    if syncing {
+        return "Syncing…".to_string();
+    }
+    match last_synced_secs_ago {
+        Some(secs) if secs < 60 => "Synced (just now)".to_string(),
+        Some(secs) if secs < 120 => "Synced (1 min ago)".to_string(),
+        Some(secs) if secs < 3600 => format!("Synced ({} mins ago)", secs / 60),
+        Some(secs) => format!("Synced ({}h ago)", secs / 3600),
+        None => "Sync".to_string(),
+    }
+}
+
+/// Choose the next visible index to select after removing the item at `prev_idx`.
+pub fn next_index_after_removal(prev_idx: usize, new_len: usize) -> Option<usize> {
+    if new_len == 0 {
+        None
+    } else {
+        Some(prev_idx.min(new_len - 1))
+    }
+}
+
+/// Clean IMAP folder names for display (e.g. `INBOX` -> `Inbox`, `[Gmail]/Sent Mail` -> `Sent`, `[Notion]` -> `Notion`).
+pub fn folder_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("INBOX") {
+        return "Inbox".to_string();
+    }
+    let stripped = trimmed
+        .strip_prefix("[Gmail]/")
+        .or_else(|| trimmed.strip_prefix("[gmail]/"))
+        .or_else(|| trimmed.strip_prefix("[Google Mail]/"))
+        .or_else(|| trimmed.strip_prefix("[google mail]/"))
+        .unwrap_or(trimmed);
+
+    if stripped.eq_ignore_ascii_case("Sent Mail") {
+        return "Sent".to_string();
+    }
+    if stripped.starts_with('[') && stripped.ends_with(']') && stripped.len() > 2 {
+        return stripped[1..stripped.len() - 1].to_string();
+    }
+    stripped.to_string()
+}
+
+/// True if `raw` is a standard system mailbox rather than a user label.
+pub fn is_system_mailbox(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "inbox"
+        || lower.contains("sent")
+        || lower.contains("draft")
+        || lower.contains("archive")
+        || lower.contains("all mail")
+        || lower.contains("spam")
+        || lower.contains("junk")
+        || lower.contains("trash")
+        || lower.contains("bin")
+        || lower.contains("deleted")
+        || lower.contains("starred")
+        || lower.contains("important")
+}
+
+fn mailbox_sort_rank(raw: &str) -> u8 {
+    let lower = folder_display_name(raw).to_ascii_lowercase();
+    if lower == "inbox" {
+        0
+    } else if lower.contains("star") {
+        1
+    } else if lower.contains("important") {
+        2
+    } else if lower.contains("sent") {
+        3
+    } else if lower.contains("draft") {
+        4
+    } else if lower.contains("all mail") || lower.contains("archive") {
+        5
+    } else if lower.contains("spam") || lower.contains("junk") {
+        6
+    } else if lower.contains("bin") || lower.contains("trash") || lower.contains("deleted") {
+        7
+    } else {
+        8
+    }
+}
+
+/// Partition folders into `(system_mailboxes, custom_labels)` in canonical order.
+pub fn partition_and_sort_folders(folders: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut mailboxes = Vec::new();
+    let mut labels = Vec::new();
+    for f in folders {
+        if is_system_mailbox(f) {
+            mailboxes.push(f.clone());
+        } else {
+            labels.push(f.clone());
+        }
+    }
+    mailboxes.sort_by(|a, b| {
+        mailbox_sort_rank(a)
+            .cmp(&mailbox_sort_rank(b))
+            .then_with(|| folder_display_name(a).cmp(&folder_display_name(b)))
+    });
+    labels.sort_by_key(|a| folder_display_name(a).to_ascii_lowercase());
+    (mailboxes, labels)
+}
+
+/// Current UTC `(year, month, day)` using Howard Hinnant's civil-from-days algorithm.
+pub fn current_utc_ymd() -> (i32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    civil_from_days(days)
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Format an ISO `raw_date` (e.g. `2026-11-27T14:30:00Z`) into a concise list timestamp
+/// (`14:30`, `Yesterday`, `Oct 18`, or `Oct 18, 2025`), falling back to `fallback_date`.
+pub fn format_display_date(raw_date: &str, fallback_date: &str, today: (i32, u32, u32)) -> String {
+    let src = if raw_date.len() >= 10 && raw_date.as_bytes()[4] == b'-' && raw_date.as_bytes()[7] == b'-' {
+        raw_date
+    } else if fallback_date.len() >= 10
+        && fallback_date.as_bytes()[4] == b'-'
+        && fallback_date.as_bytes()[7] == b'-'
+    {
+        fallback_date
+    } else {
+        return fallback_date.to_string();
+    };
+
+    let Ok(y) = src[0..4].parse::<i32>() else {
+        return fallback_date.to_string();
+    };
+    let Ok(m) = src[5..7].parse::<u32>() else {
+        return fallback_date.to_string();
+    };
+    let Ok(d) = src[8..10].parse::<u32>() else {
+        return fallback_date.to_string();
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return fallback_date.to_string();
+    }
+
+    let msg_days = days_from_civil(y, m, d);
+    let today_days = days_from_civil(today.0, today.1, today.2);
+    if msg_days == today_days {
+        if src.len() >= 16 && (src.as_bytes()[10] == b'T' || src.as_bytes()[10] == b' ') {
+            return src[11..16].to_string();
+        }
+        return "Today".to_string();
+    }
+    if today_days - msg_days == 1 {
+        return "Yesterday".to_string();
+    }
+
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS[(m - 1) as usize];
+    if y == today.0 {
+        format!("{mon} {d}")
+    } else {
+        format!("{mon} {d}, {y}")
+    }
+}
+
+/// Build clean plain-text forward body, decoding `<!--ZEM_RICH_V1-->` HTML payloads if present.
+pub fn format_forward_body(from: &str, date: &str, subject: &str, raw_body: &str) -> String {
+    let plain = super::rich_body::RichDocument::parse(raw_body).raw_text;
+    format!(
+        "\n\n---------- Forwarded message ----------\nFrom: {from}\nDate: {date}\nSubject: {subject}\n\n{plain}"
+    )
+}
+
+/// Truncate `s` to at most `max_chars` characters, preferring a clean word boundary, and append `…`.
+pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut prefix: String = s.chars().take(keep).collect();
+    if let Some(last_space) = prefix.rfind(' ') {
+        if prefix[..last_space].chars().count() >= keep / 2 {
+            prefix.truncate(last_space);
+        }
+    }
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == '-' || c == ':');
+    if trimmed.is_empty() {
+        format!("{}…", s.chars().take(keep).collect::<String>())
+    } else {
+        format!("{trimmed}…")
     }
 }
 

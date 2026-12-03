@@ -236,10 +236,17 @@ impl Config {
         Ok(short_id)
     }
 
-    /// Update the configured account email/login after OAuth discovers the user's real address.
-    pub fn update_account_email(&mut self, email: &str) {
+    /// Returns true if an actual account email (not blank or the placeholder) is configured.
+    pub fn has_account(&self) -> bool {
+        let trimmed = self.account.email.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("you@example.com")
+    }
+
+    /// Update the configured account email/name/logins in memory without writing to disk.
+    pub fn apply_account_email(&mut self, email: &str) {
+        let switching = !self.account.email.eq_ignore_ascii_case(email);
         self.account.email = email.to_string();
-        if self.account.name.trim().is_empty() || self.account.name == "Your Name" {
+        if switching || self.account.name.trim().is_empty() || self.account.name == "Your Name" {
             if let Some(local) = email.split('@').next() {
                 self.account.name = local.to_string();
             }
@@ -248,6 +255,27 @@ impl Config {
         if let Some(ref mut smtp) = self.smtp {
             smtp.login = email.to_string();
         }
+    }
+
+    /// Update the configured account email/login after OAuth discovers the user's real address.
+    pub fn update_account_email(&mut self, email: &str) {
+        self.apply_account_email(email);
+        let _ = self.save();
+    }
+
+    /// Clear account identity fields in memory while preserving OAuth client and server settings.
+    pub fn clear_account_fields(&mut self) {
+        self.account.email.clear();
+        self.account.name.clear();
+        self.imap.login.clear();
+        if let Some(ref mut smtp) = self.smtp {
+            smtp.login.clear();
+        }
+    }
+
+    /// Clear account identity fields and persist the updated config.
+    pub fn clear_account(&mut self) {
+        self.clear_account_fields();
         let _ = self.save();
     }
 

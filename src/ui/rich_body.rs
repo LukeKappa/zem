@@ -76,6 +76,8 @@ pub struct InlineStyle {
     pub font_size: Option<f32>,
     pub no_underline: bool,
     pub is_block: bool,
+    pub has_top_divider: bool,
+    pub has_bottom_divider: bool,
 }
 
 /// A styled / clickable byte range within a `Paragraph` or `ListItem` string.
@@ -569,6 +571,10 @@ fn parse_html_to_document(
     let base_state = InheritedState::default();
     walk_children(start_node, &mut ctx, base_state, &mut blocks);
 
+    if blocks.is_empty() && !raw_text.trim().is_empty() {
+        blocks = parse_plain_text_document(raw_text).blocks;
+    }
+
     RichDocument {
         blocks,
         raw_text: raw_text.to_string(),
@@ -634,7 +640,7 @@ fn walk_children(
                 ) {
                     continue;
                 }
-                if is_hidden_element(el) {
+                if is_hidden_node(child, el) {
                     continue;
                 }
 
@@ -772,18 +778,56 @@ fn walk_children(
                             card_state.card_depth = 1;
                             walk_children(child, ctx, card_state, &mut card_children);
                             if !card_children.is_empty() {
-                                if card_children.len() == 1
-                                    && matches!(
-                                        card_children[0],
+                                if card_children.len() == 1 {
+                                    match &card_children[0] {
                                         RichBlock::Link {
-                                            is_button: true,
-                                            ..
+                                            label,
+                                            url,
+                                            is_button,
+                                            bg_color,
+                                            text_color,
+                                            align,
+                                        } if *is_button || label.chars().count() <= 60 => {
+                                            // Promote bulletproof table-cell CTA buttons (and don't double-wrap <a> buttons)
+                                            out.push(RichBlock::Link {
+                                                label: label.clone(),
+                                                url: url.clone(),
+                                                is_button: true,
+                                                bg_color: bg_color.or(style.bg_color),
+                                                text_color: text_color.or(style.text_color),
+                                                align: *align,
+                                            });
+                                            continue;
                                         }
-                                    )
-                                {
-                                    // Don't double-wrap a single CTA button table cell in a card
-                                    out.extend(card_children);
-                                } else if ctx.take_budget() {
+                                        RichBlock::Paragraph {
+                                            text,
+                                            spans,
+                                            align,
+                                            text_color,
+                                            ..
+                                        } if spans.len() == 1
+                                            && spans[0].start == 0
+                                            && spans[0].end == text.len()
+                                            && spans[0].link_url.is_some()
+                                            && text.chars().count() <= 60 =>
+                                        {
+                                            out.push(RichBlock::Link {
+                                                label: text.clone(),
+                                                url: spans[0].link_url.clone().unwrap(),
+                                                is_button: true,
+                                                bg_color: style.bg_color,
+                                                text_color: spans[0]
+                                                    .color
+                                                    .or(*text_color)
+                                                    .or(style.text_color),
+                                                align: *align,
+                                            });
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if ctx.take_budget() {
                                     out.push(RichBlock::Card {
                                         children: card_children,
                                         bg_color: style.bg_color,
@@ -793,7 +837,21 @@ fn walk_children(
                                 }
                             }
                         } else {
+                            if style.has_top_divider
+                                && !matches!(out.last(), Some(RichBlock::Divider))
+                                && ctx.take_budget()
+                            {
+                                out.push(RichBlock::Divider);
+                            }
+                            let before_len = out.len();
                             walk_children(child, ctx, next, out);
+                            if style.has_bottom_divider
+                                && out.len() > before_len
+                                && !matches!(out.last(), Some(RichBlock::Divider))
+                                && ctx.take_budget()
+                            {
+                                out.push(RichBlock::Divider);
+                            }
                         }
                     }
                     _ => {
@@ -956,7 +1014,7 @@ fn push_inline_anchor_pieces(
                 if matches!(
                     tag.as_str(),
                     "style" | "script" | "head" | "title" | "noscript" | "template" | "svg" | "img"
-                ) || is_hidden_element(el)
+                ) || is_hidden_node(child, el)
                 {
                     continue;
                 }
@@ -1007,7 +1065,7 @@ fn handle_table_row(
                 c.value(),
                 Node::Element(el)
                     if (el.name().eq_ignore_ascii_case("td") || el.name().eq_ignore_ascii_case("th"))
-                        && !is_hidden_element(el)
+                        && !is_hidden_node(*c, el)
             )
         })
         .collect();
@@ -1069,13 +1127,23 @@ fn handle_table_row(
         return;
     }
 
-    // Keep horizontal layout for compact 2–4 column rows (no nested Cards/Rows inside)
+    // Keep horizontal layout for compact 2–4 column rows (allow nested badge Cards when alongside an icon cell)
+    let has_icon_cell = rendered_cells.iter().any(|c| {
+        c.len() == 1
+            && matches!(
+                c[0],
+                RichBlock::Image {
+                    width: Some(w), ..
+                } if w <= 48.0
+            )
+    });
     let is_compact = rendered_cells.len() <= 4
         && rendered_cells.iter().all(|c| {
             c.len() <= 4
-                && !c
-                    .iter()
-                    .any(|b| matches!(b, RichBlock::Card { .. } | RichBlock::Row { .. }))
+                && (has_icon_cell
+                    || !c
+                        .iter()
+                        .any(|b| matches!(b, RichBlock::Card { .. } | RichBlock::Row { .. })))
         });
 
     if is_compact {
@@ -1213,7 +1281,7 @@ fn collect_plain_text(node: NodeRef<'_, Node>) -> String {
                         matches!(
                             el.name().to_ascii_lowercase().as_str(),
                             "style" | "script" | "head" | "title" | "noscript" | "template"
-                        ) || is_hidden_element(el)
+                        ) || is_hidden_node(a, el)
                     }
                     _ => false,
                 });
@@ -1276,7 +1344,11 @@ fn has_text_or_inline_siblings(node: NodeRef<'_, Node>) -> bool {
 }
 
 /// Detect hidden preheader / screen-reader / invisible spacer elements in HTML emails.
-fn is_hidden_element(el: &Element) -> bool {
+///
+/// Note: MJML and responsive email templates routinely put `font-size:0px` on outer
+/// layout `<td>` / `<div class="mj-column-per-100">` wrappers while setting `font-size:14px`
+/// on inner text elements. So `font-size:0` only hides leaf nodes (no child elements).
+fn is_hidden_node(node: NodeRef<'_, Node>, el: &Element) -> bool {
     if el.attr("hidden").is_some() {
         return true;
     }
@@ -1298,11 +1370,21 @@ fn is_hidden_element(el: &Element) -> bool {
             || compact.contains("mso-hide:all")
             || compact.contains("opacity:0;")
             || compact.ends_with("opacity:0")
-            || compact.contains("max-height:0")
-            || compact.contains("font-size:0")
-            || (compact.contains("overflow:hidden") && compact.contains("height:0"))
+            || (compact.contains("overflow:hidden")
+                && (compact.contains("max-height:0") || compact.contains("height:0")))
         {
             return true;
+        }
+        let has_zero_font = compact.contains("font-size:0px")
+            || compact.contains("font-size:0;")
+            || compact.ends_with("font-size:0");
+        if has_zero_font {
+            let has_child_elements = node
+                .children()
+                .any(|c| matches!(c.value(), Node::Element(_)));
+            if !has_child_elements {
+                return true;
+            }
         }
     }
     false
@@ -1360,7 +1442,7 @@ fn parse_element_style(el: &Element) -> InlineStyle {
                         st.border_color = Some(c);
                     }
                 }
-                "border" | "border-top" | "border-bottom" => {
+                "border" => {
                     let lower = v.to_ascii_lowercase();
                     if !lower.contains("none") && !lower.starts_with('0') {
                         for tok in v.split_whitespace() {
@@ -1369,6 +1451,18 @@ fn parse_element_style(el: &Element) -> InlineStyle {
                                 break;
                             }
                         }
+                    }
+                }
+                "border-top" => {
+                    let lower = v.to_ascii_lowercase();
+                    if !lower.contains("none") && !lower.starts_with('0') {
+                        st.has_top_divider = true;
+                    }
+                }
+                "border-bottom" => {
+                    let lower = v.to_ascii_lowercase();
+                    if !lower.contains("none") && !lower.starts_with('0') {
+                        st.has_bottom_divider = true;
                     }
                 }
                 "border-radius" => {
@@ -1682,4 +1776,76 @@ pub fn html_to_plain_text(html: &str) -> String {
     let mut out = String::new();
     flatten_blocks_to_plain(&doc.blocks, &mut out);
     out
+}
+
+/// Find all non-overlapping, case-insensitive UTF-8 byte ranges of `query` in `text`.
+pub fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let needle_chars: Vec<char> = needle.chars().collect();
+    let mut lower_chars: Vec<char> = Vec::with_capacity(text.len());
+    let mut orig_starts: Vec<usize> = Vec::with_capacity(text.len());
+    for (b_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            lower_chars.push(lc);
+            orig_starts.push(b_idx);
+        }
+    }
+    orig_starts.push(text.len());
+
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i + needle_chars.len() <= lower_chars.len() {
+        if lower_chars[i..i + needle_chars.len()] == needle_chars[..] {
+            let start = orig_starts[i];
+            let end = orig_starts[i + needle_chars.len()];
+            if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                ranges.push(start..end);
+            }
+            i += needle_chars.len();
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+fn count_matches_in_blocks(blocks: &[RichBlock], query: &str) -> usize {
+    let mut total = 0;
+    for block in blocks {
+        match block {
+            RichBlock::Heading { text, .. }
+            | RichBlock::Paragraph { text, .. }
+            | RichBlock::Quote { text }
+            | RichBlock::ListItem { text, .. }
+            | RichBlock::CodeBlock { text } => {
+                total += find_case_insensitive_ranges(text, query).len();
+            }
+            RichBlock::Link { label, .. } => {
+                total += find_case_insensitive_ranges(label, query).len();
+            }
+            RichBlock::Row { cells } => {
+                for cell in cells {
+                    total += count_matches_in_blocks(cell, query);
+                }
+            }
+            RichBlock::Card { children, .. } => {
+                total += count_matches_in_blocks(children, query);
+            }
+            RichBlock::Image { .. } | RichBlock::Divider => {}
+        }
+    }
+    total
+}
+
+impl RichDocument {
+    /// Count total case-insensitive occurrences of `query` across all rendered blocks.
+    pub fn count_matches(&self, query: &str) -> usize {
+        if query.trim().is_empty() {
+            return 0;
+        }
+        count_matches_in_blocks(&self.blocks, query)
+    }
 }

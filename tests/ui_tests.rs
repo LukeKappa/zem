@@ -4,7 +4,7 @@ use zem::ui::workspace::{extract_email_address, sender_display_name, sender_init
 
 #[test]
 fn theme_presets_cycle_and_build() {
-    let mut current = ThemePreset::Graphite;
+    let mut current = ThemePreset::Obsidian;
     let mut visited = Vec::new();
     for _ in 0..ThemePreset::ALL.len() {
         let theme = Theme::from_preset(current);
@@ -14,8 +14,9 @@ fn theme_presets_cycle_and_build() {
         visited.push(current);
         current = current.next();
     }
-    assert_eq!(current, ThemePreset::Graphite);
+    assert_eq!(current, ThemePreset::Obsidian);
     assert_eq!(visited.len(), ThemePreset::ALL.len());
+    assert_eq!(Theme::default().preset, ThemePreset::Obsidian);
 }
 
 #[test]
@@ -53,11 +54,14 @@ fn command_palette_filtering() {
     assert!(!all.is_empty());
     assert_eq!(filtered_commands("").len(), all.len());
 
+    let obsidian = filtered_commands("obsidian");
+    assert!(obsidian.iter().any(|c| c.label.contains("Obsidian")));
+
     let graphite = filtered_commands("graphite");
     assert!(graphite.iter().any(|c| c.label.contains("Graphite")));
 
     let theme_cmds = filtered_commands("theme");
-    assert!(theme_cmds.len() >= 6);
+    assert!(theme_cmds.len() >= 7);
 
     assert!(filtered_commands("nonexistent_xyz_command").is_empty());
 }
@@ -422,5 +426,534 @@ fn twitch_live_notification_layout_parsing() {
         }
         _ => false,
     }));
+}
+
+#[test]
+fn indeed_job_match_layout_parsing() {
+    use zem::ui::rich_body::{RichBlock, RichDocument, RichEmailPayload};
+
+    let indeed_html = RichEmailPayload {
+        html: Some(
+            r##"<body bgcolor="#f3f2f1">
+              <table style="background-color:#f3f2f1" width="100%">
+                <tr><td align="center">
+                  <table style="max-width:600px;background-color:#ffffff" width="100%">
+                    <tr><td><p>Hi Luke Shane,</p></td></tr>
+                    <tr><td>
+                      <table style="max-width:600px;border-top:1px solid #e4e2e0" width="100%">
+                        <tr><td>
+                          <h2><a href="https://indeed.com/job/1" style="color:#2d2d2d;display:block;text-decoration:underline">Experienced Barista / Coffee Shop Assistant</a></h2>
+                          <p><span>Marvellous Maids · Roodepoort, Gauteng</span></p>
+                          <p><span>R5 000 - R6 000 a month</span></p>
+                        </td></tr>
+                      </table>
+                    </td></tr>
+                    <tr><td>
+                      <table width="100%">
+                        <tr>
+                          <td align="center" style="background-color:#004fcb;border-radius:12px;text-align:center">
+                            <a href="https://indeed.com/job/1" style="display:block;color:#ffffff"><span>View job</span></a>
+                          </td>
+                        </tr>
+                      </table>
+                    </td></tr>
+                    <tr><td>
+                      <table width="100%">
+                        <tr>
+                          <td align="center" style="background-color:#ffffff;border:1px solid #e4e2e0;border-radius:12px;text-align:center">
+                            <a href="https://indeed.com/bad-match" style="display:block;color:#004fcb"><span>This is a bad match</span></a>
+                          </td>
+                        </tr>
+                      </table>
+                    </td></tr>
+                    <tr><td>
+                      <table style="max-width:600px;border:0;border-top:1px solid #e4e2e0" width="100%">
+                        <tr><td><h2>Keep your profile up to date</h2></td></tr>
+                        <tr><td>
+                          <table width="100%">
+                            <tr>
+                              <td width="36"><img src="https://prod.statics.indeed.com/profile.png" width="24" height="24"></td>
+                              <td>
+                                <a href="https://indeed.com/profile" style="color:#2d2d2d">Recent work experience</a>
+                                <p>Barista</p>
+                                <table width="100%">
+                                  <tr><td style="background-color:#fdefe9;border-radius:8px">
+                                    <table><tr>
+                                      <td><img src="https://prod.statics.indeed.com/warn.png" width="18" height="18"></td>
+                                      <td><span>Has not been updated in over a year</span></td>
+                                    </tr></table>
+                                  </td></tr>
+                                </table>
+                              </td>
+                              <td width="44"><a href="https://indeed.com/edit"><img src="https://prod.statics.indeed.com/edit.png" width="24" height="24"></a></td>
+                            </tr>
+                          </table>
+                        </td></tr>
+                      </table>
+                    </td></tr>
+                  </table>
+                </td></tr>
+              </table>
+            </body>"##.into(),
+        ),
+        text: None,
+        inline_images: vec![],
+    };
+
+    let doc = RichDocument::parse(&indeed_html.encode());
+
+    // border-top:1px solid #e4e2e0 should emit Dividers, NOT wrap sections in Cards
+    assert!(doc.blocks.iter().any(|b| matches!(b, RichBlock::Divider)));
+    assert!(!doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Card { children, .. }
+            if children.iter().any(|c| matches!(c, RichBlock::Heading { text, .. } if text.contains("Experienced Barista") || text.contains("Keep your profile")))
+    )));
+
+    // Both table-cell CTA buttons must be promoted to Link { is_button: true } with td bg_color
+    assert!(doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Link { label, is_button: true, bg_color: Some(0x004FCB), text_color: Some(0xFFFFFF), .. }
+            if label == "View job"
+    )));
+    assert!(doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Link { label, is_button: true, bg_color: Some(0xFFFFFF), text_color: Some(0x004FCB), .. }
+            if label == "This is a bad match"
+    )));
+    assert!(!doc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Card { children, .. }
+            if children.iter().any(|c| matches!(c, RichBlock::Link { label, .. } if label == "View job" || label == "This is a bad match"))
+    )));
+
+    // Profile row with 24px icons + nested #fdefe9 warning badge Card must remain a 3-cell Row
+    assert!(doc.blocks.iter().any(|b| match b {
+        RichBlock::Row { cells } if cells.len() == 3 => {
+            cells[1].iter().any(|inner| matches!(inner, RichBlock::Card { bg_color: Some(0xFDEFE9), .. }))
+        }
+        _ => false,
+    }));
+}
+
+#[test]
+fn folder_display_and_grouping() {
+    use zem::ui::workspace::{folder_display_name, is_system_mailbox, partition_and_sort_folders};
+
+    assert_eq!(folder_display_name("INBOX"), "Inbox");
+    assert_eq!(folder_display_name("[Gmail]/All Mail"), "All Mail");
+    assert_eq!(folder_display_name("[Gmail]/Sent Mail"), "Sent");
+    assert_eq!(folder_display_name("[Gmail]/Bin"), "Bin");
+    assert_eq!(folder_display_name("[Notion]"), "Notion");
+    assert_eq!(folder_display_name("Security Alerts"), "Security Alerts");
+
+    assert!(is_system_mailbox("INBOX"));
+    assert!(is_system_mailbox("[Gmail]/Sent Mail"));
+    assert!(is_system_mailbox("[Gmail]/Bin"));
+    assert!(!is_system_mailbox("Security Alerts"));
+    assert!(!is_system_mailbox("[Notion]"));
+
+    let raw = vec![
+        "[Notion]".to_string(),
+        "[Gmail]/Bin".to_string(),
+        "[Gmail]/Sent Mail".to_string(),
+        "Security Alerts".to_string(),
+        "INBOX".to_string(),
+        "[Gmail]/Drafts".to_string(),
+        "[Gmail]/Starred".to_string(),
+    ];
+    let (mailboxes, labels) = partition_and_sort_folders(&raw);
+    assert_eq!(
+        mailboxes,
+        vec![
+            "INBOX",
+            "[Gmail]/Starred",
+            "[Gmail]/Sent Mail",
+            "[Gmail]/Drafts",
+            "[Gmail]/Bin",
+        ]
+    );
+    assert_eq!(labels, vec!["[Notion]", "Security Alerts"]);
+}
+
+#[test]
+fn friendly_date_formatting() {
+    use zem::ui::workspace::format_display_date;
+
+    let today = (2026, 11, 27);
+    assert_eq!(
+        format_display_date("2026-11-27T14:35:00Z", "2026-11-27", today),
+        "14:35"
+    );
+    assert_eq!(
+        format_display_date("2026-11-26T09:10:00Z", "2026-11-26", today),
+        "Yesterday"
+    );
+    assert_eq!(
+        format_display_date("2026-10-18T12:00:00Z", "2026-10-18", today),
+        "Oct 18"
+    );
+    assert_eq!(
+        format_display_date("2025-12-03T08:00:00Z", "2025-12-03", today),
+        "Dec 3, 2025"
+    );
+    assert_eq!(format_display_date("", "10:24 AM", today), "10:24 AM");
+}
+
+#[test]
+fn forward_body_decodes_rich_html_payload() {
+    use zem::ui::rich_body::RichEmailPayload;
+    use zem::ui::workspace::format_forward_body;
+
+    let payload = RichEmailPayload {
+        html: Some("<p>Hello <b>Luke</b>, check <a href=\"https://example.com\">this</a>.</p>".into()),
+        text: Some("Hello Luke, check this.".into()),
+        inline_images: vec![],
+    };
+    let fwd = format_forward_body(
+        "Alice <alice@example.com>",
+        "Nov 27",
+        "Test Subject",
+        &payload.encode(),
+    );
+    assert!(fwd.contains("Forwarded message"));
+    assert!(fwd.contains("Hello Luke, check this."));
+    assert!(!fwd.contains("ZEM_RICH_V1"));
+    assert!(!fwd.contains("<p>"));
+}
+
+#[test]
+fn triage_next_index_selection() {
+    use zem::ui::workspace::next_index_after_removal;
+
+    assert_eq!(next_index_after_removal(0, 5), Some(0));
+    assert_eq!(next_index_after_removal(2, 5), Some(2));
+    assert_eq!(next_index_after_removal(5, 5), Some(4));
+    assert_eq!(next_index_after_removal(0, 0), None);
+}
+
+#[test]
+fn command_palette_includes_navigation_and_triage() {
+    use zem::ui::command_palette::filtered_commands;
+
+    assert!(filtered_commands("reply all").iter().any(|c| c.shortcut == "Shift+R"));
+    assert!(filtered_commands("forward").iter().any(|c| c.shortcut == "F"));
+    assert!(filtered_commands("toggle read").iter().any(|c| c.shortcut == "U"));
+    assert!(filtered_commands("toggle star").iter().any(|c| c.shortcut == "S"));
+}
+
+#[test]
+fn truncate_ellipsis_word_boundaries() {
+    use zem::ui::workspace::truncate_ellipsis;
+
+    assert_eq!(truncate_ellipsis("Short subject", 44), "Short subject");
+    assert_eq!(
+        truncate_ellipsis("ResHub Reservationist @ The Capital Hotels and Apartments", 44),
+        "ResHub Reservationist @ The Capital Hotels…"
+    );
+    assert_eq!(
+        truncate_ellipsis("🔴 LIVE NOW: I am officially on your screen today!", 25),
+        "🔴 LIVE NOW: I am…"
+    );
+    assert_eq!(truncate_ellipsis("SuperLongSingleWordWithoutAnySpacesAtAll", 12), "SuperLongSi…");
+}
+
+#[test]
+fn sync_status_formatting() {
+    use zem::ui::workspace::format_sync_status;
+
+    assert_eq!(format_sync_status(true, Some(120), None), "Syncing…");
+    assert_eq!(format_sync_status(false, Some(12), None), "Synced (just now)");
+    assert_eq!(format_sync_status(false, Some(75), None), "Synced (1 min ago)");
+    assert_eq!(format_sync_status(false, Some(300), None), "Synced (5 mins ago)");
+    assert_eq!(format_sync_status(false, Some(7200), None), "Synced (2h ago)");
+    assert_eq!(format_sync_status(false, None, None), "Sync");
+    assert_eq!(
+        format_sync_status(false, Some(10), Some("Auth error")),
+        "Auth error"
+    );
+}
+
+#[test]
+fn custom_theme_json_parsing_and_partial_override() {
+    use zem::ui::theme::{ThemesFile, parse_hex_hsla};
+
+    assert!(parse_hex_hsla("#4E74F8").is_some());
+    assert!(parse_hex_hsla("#fff").is_some());
+    assert!(parse_hex_hsla("#7AA2F729").is_some());
+    assert!(parse_hex_hsla("not-a-color").is_none());
+
+    let raw = r##"{
+        "active_theme": "Solar",
+        "custom_themes": [
+            {
+                "name": "Graphite",
+                "accent": "#FF00AA"
+            },
+            {
+                "name": "Solar",
+                "description": "Warm light",
+                "is_dark": false,
+                "background": "#FDF6E3",
+                "accent": "#268BD2"
+            }
+        ]
+    }"##;
+
+    let tf = ThemesFile::from_json_str(raw).unwrap();
+    let themes = tf.all_themes();
+    assert_eq!(themes.len(), 8);
+    let active = tf.resolve_active();
+    assert_eq!(active.name, "Solar");
+    assert!(!active.is_dark);
+
+    let pretty = tf.to_json_pretty().unwrap();
+    let roundtrip = ThemesFile::from_json_str(&pretty).unwrap();
+    assert_eq!(roundtrip.active_theme, "Solar");
+}
+
+#[test]
+fn keybinds_json_parse_match_and_roundtrip() {
+    use zem::ui::keybinds::{KeyChord, KeybindAction, KeybindConfig};
+
+    let chord = KeyChord::parse("Ctrl+Shift+K").unwrap();
+    assert!(chord.ctrl && chord.shift && !chord.alt && chord.key == "k");
+    assert_eq!(chord.to_spec(), "ctrl+shift+k");
+    assert_eq!(chord.format_display(), "Ctrl+Shift+K");
+
+    let del = KeyChord::parse("del").unwrap();
+    assert_eq!(del.key, "delete");
+    assert_eq!(del.format_display(), "Del");
+
+    // Partial JSON fills missing actions with defaults
+    let partial = r#"{ "archive": "x", "command_palette": "ctrl+p" }"#;
+    let cfg = KeybindConfig::from_json_str(partial).unwrap();
+    assert_eq!(cfg.binding_str(KeybindAction::Archive), "x");
+    assert_eq!(cfg.display_shortcut(KeybindAction::CommandPalette), "Ctrl+P");
+    assert_eq!(cfg.binding_str(KeybindAction::Compose), "ctrl+n");
+
+    let pretty = cfg.to_json_pretty().unwrap();
+    let roundtrip = KeybindConfig::from_json_str(&pretty).unwrap();
+    assert_eq!(roundtrip.binding_str(KeybindAction::Archive), "x");
+}
+
+#[test]
+fn in_email_search_ranges_and_span_merge() {
+    use gpui::{HighlightStyle, rgb};
+    use zem::ui::email_viewer::merge_search_highlights;
+    use zem::ui::rich_body::{RichDocument, RichEmailPayload, find_case_insensitive_ranges};
+
+    let ranges = find_case_insensitive_ranges("Hello Twitch, twitch is live!", "TWITCH");
+    assert_eq!(ranges, vec![6..12, 14..20]);
+
+    let payload = RichEmailPayload {
+        html: Some("<p>Hello <b>Twitch</b>!</p><p>Watch twitch now</p>".into()),
+        text: None,
+        inline_images: vec![],
+    };
+    let doc = RichDocument::parse(&payload.encode());
+    assert_eq!(doc.count_matches("twitch"), 2);
+
+    // Overlapping bold span (6..16) and search match (10..15) must split into 3 sorted non-overlapping ranges
+    let text = "Hello BoldWorld!";
+    let base = vec![(
+        6..16,
+        HighlightStyle {
+            color: Some(rgb(0x4E74F8).into()),
+            ..Default::default()
+        },
+    )];
+    let merged = merge_search_highlights(
+        text,
+        &base,
+        "world",
+        rgb(0xFFCC56).into(),
+        rgb(0x111111).into(),
+    );
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0].0, 6..10);
+    assert_eq!(merged[1].0, 10..15);
+    assert_eq!(merged[2].0, 15..16);
+    assert!(merged[1].1.background_color.is_some());
+}
+
+#[test]
+fn svg_icon_assets_all_load_valid_svg() {
+    use gpui::AssetSource;
+    use zem::ui::icons::{IconName, ZemAssets};
+
+    let assets = ZemAssets;
+    let listed = assets.list("icons").unwrap();
+    assert_eq!(listed.len(), IconName::ALL.len());
+
+    for name in IconName::ALL {
+        let bytes = assets
+            .load(name.path())
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing icon asset {}", name.path()));
+        let svg_str = std::str::from_utf8(&bytes).unwrap();
+        assert!(svg_str.contains("<svg "));
+        assert!(svg_str.contains("viewBox=\"0 0 512 512\""));
+        assert!(!svg_str.contains("currentColor"));
+        assert!(svg_str.contains("</svg>"));
+    }
+}
+
+#[test]
+fn mjml_reddit_font_size_zero_wrapper_and_fallback_parsing() {
+    use zem::ui::rich_body::{RichBlock, RichDocument, RichEmailPayload};
+
+    // 1. MJML layout (like Reddit login link): outer <td> and <div class="mj-column-per-100">
+    // have `font-size:0px`, while inner content has `font-size:14px` and a leaf preheader has `font-size:0px`.
+    let html = r##"<!doctype html>
+<html>
+<body>
+  <div style="display:none;font-size:1px;max-height:0px;overflow:hidden;">Hidden preheader</div>
+  <span style="font-size:0px">Invisible leaf spacer</span>
+  <table role="presentation" width="100%">
+    <tr>
+      <td style="direction:ltr;font-size:0px;padding:20px 0;text-align:center;">
+        <div class="mj-column-per-100" style="font-size:0px;text-align:left;display:inline-block;width:100%;">
+          <table role="presentation" width="100%">
+            <tr>
+              <td style="font-size:0px;padding:10px 25px;word-break:break-word;">
+                <div style="font-size:16px;line-height:24px;color:#1c1c1c;">
+                  Here is your one-click Reddit login link.
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td align="center" style="font-size:0px;padding:10px 25px;">
+                <a href="https://www.reddit.com/login/token" style="background:#ff4500;color:#ffffff;font-size:14px;border-radius:9999px;padding:12px 24px;text-decoration:none;">
+                  Log in to Reddit
+                </a>
+              </td>
+            </tr>
+          </table>
+        </div>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"##;
+
+    let payload = RichEmailPayload {
+        html: Some(html.into()),
+        text: Some("Here is your one-click Reddit login link: https://www.reddit.com/login/token".into()),
+        inline_images: vec![],
+    };
+    let doc = RichDocument::parse(&payload.encode());
+
+    assert!(!doc.blocks.is_empty(), "MJML email must not render empty");
+
+    let mut all_text = String::new();
+    let mut found_cta = false;
+    for b in &doc.blocks {
+        match b {
+            RichBlock::Paragraph { text, .. } => {
+                all_text.push_str(text);
+                all_text.push(' ');
+            }
+            RichBlock::Link {
+                label, is_button, ..
+            } => {
+                all_text.push_str(label);
+                if label.contains("Log in to Reddit") && *is_button {
+                    found_cta = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        all_text.contains("one-click Reddit login link"),
+        "Missing main body text: {all_text}"
+    );
+    assert!(found_cta, "Missing Log in to Reddit CTA button");
+    assert!(
+        !all_text.contains("Hidden preheader") && !all_text.contains("Invisible leaf spacer"),
+        "Hidden preheader/leaf spacer should remain stripped: {all_text}"
+    );
+
+    // 2. Fallback to plain text if HTML produces zero blocks
+    let empty_html_payload = RichEmailPayload {
+        html: Some("<html><body><div style=\"display:none\">only hidden</div></body></html>".into()),
+        text: Some("Fallback readable text".into()),
+        inline_images: vec![],
+    };
+    let fallback_doc = RichDocument::parse(&empty_html_payload.encode());
+    assert!(
+        matches!(
+            fallback_doc.blocks.first(),
+            Some(RichBlock::Paragraph { text, .. }) if text.contains("Fallback readable text")
+        ),
+        "Expected plain-text fallback when HTML yields 0 blocks"
+    );
+}
+
+#[test]
+fn envelope_matches_query_and_palette_searches_emails() {
+    use zem::backend::{BackendService, types::EnvelopeSummary};
+    use zem::config::{AccountSection, Config, EncryptionMode, ImapSection};
+    use zem::ui::command_palette::{PaletteEntry, build_palette_entries};
+    use zem::ui::workspace::Workspace;
+
+    let env = EnvelopeSummary {
+        id: "e-1".into(),
+        from: "GitHub <notifications@github.com>".into(),
+        to: "luke@example.com".into(),
+        cc: String::new(),
+        reply_to: String::new(),
+        subject: "Run failed: pages build".into(),
+        date: "2026-12-03".into(),
+        raw_date: "2026-12-03T10:00:00Z".into(),
+        message_id: "<e1@github.com>".into(),
+        is_read: false,
+    };
+
+    assert!(Workspace::envelope_matches_query(&env, None, "github pages"));
+    assert!(Workspace::envelope_matches_query(
+        &env,
+        Some("Deployment artifact #42 failed"),
+        "github artifact"
+    ));
+    assert!(!Workspace::envelope_matches_query(&env, None, "github nonexistent"));
+
+    let (cmd_tx, _cmd_rx) = flume::unbounded();
+    let (_event_tx, event_rx) = flume::unbounded();
+    let service = BackendService { cmd_tx, event_rx };
+    let cfg = Config {
+        account: AccountSection {
+            name: "Luke".into(),
+            email: "luke@example.com".into(),
+            folder_aliases: Default::default(),
+        },
+        imap: ImapSection {
+            host: "imap.gmail.com".into(),
+            port: 993,
+            encryption: EncryptionMode::Tls,
+            login: "luke@example.com".into(),
+            password_command: None,
+        },
+        smtp: None,
+        oauth: None,
+    };
+    let mut ws = Workspace::new(cfg, &service);
+    ws.persist_config = false;
+    ws.command_palette_query = "alice".into();
+
+    let entries = build_palette_entries(&ws);
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, PaletteEntry::Email { envelope, .. } if envelope.from.contains("Alice"))),
+        "Ctrl+K palette should include matching emails"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, PaletteEntry::SearchMail { query } if query == "alice")),
+        "Ctrl+K palette should include Search all mail entry"
+    );
 }
 

@@ -269,3 +269,74 @@ fn test_upsert_and_paginated_envelopes() {
     assert_eq!(next_3[0].id, "uid-7");
     assert_eq!(next_3[2].id, "uid-5");
 }
+
+#[test]
+fn test_search_envelopes_matches_subject_sender_and_body_multiword() {
+    let cache = EmailCache::open_in_memory().unwrap();
+    cache
+        .save_envelopes(
+            "INBOX",
+            &[
+                EnvelopeSummary {
+                    id: "101".into(),
+                    from: "Reddit <noreply@reddit.com>".into(),
+                    to: "me@example.com".into(),
+                    cc: String::new(),
+                    reply_to: String::new(),
+                    subject: "Here's your Reddit login link".into(),
+                    date: "2026-12-03".into(),
+                    raw_date: "2026-12-03T10:00:00Z".into(),
+                    message_id: "<101@reddit.com>".into(),
+                    is_read: false,
+                },
+                EnvelopeSummary {
+                    id: "102".into(),
+                    from: "Alice <alice@example.com>".into(),
+                    to: "me@example.com".into(),
+                    cc: String::new(),
+                    reply_to: String::new(),
+                    subject: "Weekly sync".into(),
+                    date: "2026-12-02".into(),
+                    raw_date: "2026-12-02T10:00:00Z".into(),
+                    message_id: "<102@example.com>".into(),
+                    is_read: true,
+                },
+            ],
+        )
+        .unwrap();
+    cache
+        .save_envelopes(
+            "Archive",
+            &[EnvelopeSummary {
+                id: "201".into(),
+                from: "Billing <billing@acme.io>".into(),
+                to: "me@example.com".into(),
+                cc: String::new(),
+                reply_to: String::new(),
+                subject: "Receipt".into(),
+                date: "2026-12-01".into(),
+                raw_date: "2026-12-01T10:00:00Z".into(),
+                message_id: "<201@acme.io>".into(),
+                is_read: true,
+            }],
+        )
+        .unwrap();
+    cache
+        .save_message("Archive", "201", "Invoice #9941 paid in full via card.")
+        .unwrap();
+
+    // Multi-word across subject + sender
+    let reddit_hits = cache.search_envelopes("reddit login", 20);
+    assert_eq!(reddit_hits.len(), 1);
+    assert_eq!(reddit_hits[0].0, "INBOX");
+    assert_eq!(reddit_hits[0].1.id, "101");
+
+    // Multi-word across sender + cached body in another folder
+    let body_hits = cache.search_envelopes("billing 9941", 20);
+    assert_eq!(body_hits.len(), 1);
+    assert_eq!(body_hits[0].0, "Archive");
+    assert_eq!(body_hits[0].1.id, "201");
+
+    // Empty / whitespace returns nothing
+    assert!(cache.search_envelopes("   ", 20).is_empty());
+}

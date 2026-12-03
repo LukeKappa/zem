@@ -2,11 +2,14 @@ use gpui::prelude::*;
 use gpui::*;
 
 use super::h_flex;
-use super::workspace::Workspace;
+use super::icons::{IconName, icon};
+use super::keybinds::KeybindAction;
+use super::tooltip::Tooltip;
+use super::workspace::{Workspace, format_sync_status, now_epoch_secs};
 
-/// FluxDown-style compact 26px bottom status bar.
-/// Shows connection state, active account, live status/error message, unread/total counts,
-/// active theme preset, and one-click manual sync.
+/// Compact 26px bottom status bar.
+/// Left: connection state, active account, clickable sync state (`Synced (X mins ago)`).
+/// Right: unread/total counts and active theme.
 pub struct StatusBar {
     workspace: Entity<Workspace>,
 }
@@ -14,6 +17,17 @@ pub struct StatusBar {
 impl StatusBar {
     pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self { workspace }
     }
 }
@@ -24,12 +38,22 @@ impl Render for StatusBar {
         let theme = ws.theme.clone();
         let connected = ws.connected;
         let is_demo = ws.is_demo_mode;
-        let account: SharedString = ws.config.account.email.clone().into();
-        let status_msg: SharedString = ws.status_message.clone().into();
-        let last_error = ws.last_error.clone();
+        let account: SharedString = if ws.config.account.email.trim().is_empty() {
+            "Not signed in".into()
+        } else {
+            ws.config.account.email.clone().into()
+        };
+        let last_error = ws.last_error.clone().filter(|_| !is_demo);
+        let secs_ago = ws
+            .last_synced_epoch
+            .map(|ts| now_epoch_secs().saturating_sub(ts));
+        let sync_label: SharedString =
+            format_sync_status(ws.syncing, secs_ago, last_error.as_deref()).into();
+        let has_err = last_error.is_some();
         let unread = ws.total_unread();
         let total = ws.total_in_folder();
-        let theme_name: SharedString = theme.preset.name().into();
+        let theme_name: SharedString = theme.name.clone().into();
+        let sync_sc = ws.keybinds.display_shortcut(KeybindAction::Sync);
 
         let ws_sync = self.workspace.clone();
         let ws_theme = self.workspace.clone();
@@ -43,7 +67,7 @@ impl Render for StatusBar {
         };
 
         let conn_label = if connected {
-            "IMAP Connected"
+            "Connected"
         } else if is_demo {
             "Preview"
         } else {
@@ -63,7 +87,7 @@ impl Render for StatusBar {
             .bg(theme.chrome)
             .border_t_1()
             .border_color(theme.hairline)
-            // Left: connection + account + status/error
+            // Left: connection + account + clickable sync status
             .child(
                 h_flex()
                     .gap(px(10.))
@@ -73,6 +97,7 @@ impl Render for StatusBar {
                         h_flex()
                             .gap(px(5.))
                             .items_center()
+                            .flex_shrink_0()
                             .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
                             .child(
                                 div()
@@ -86,27 +111,52 @@ impl Render for StatusBar {
                         div()
                             .text_size(px(11.))
                             .text_color(theme.text_tertiary)
+                            .whitespace_nowrap()
                             .child(account),
                     )
                     .child(sep())
                     .child(
-                        div()
+                        h_flex()
+                            .id("status-sync-now")
+                            .px(px(5.))
+                            .py(px(1.))
+                            .gap(px(4.))
+                            .items_center()
+                            .rounded(theme.radius_sm)
+                            .cursor_pointer()
                             .text_size(px(11.))
-                            .text_color(if last_error.is_some() && !is_demo {
+                            .text_color(if has_err {
                                 theme.danger
+                            } else if ws.syncing {
+                                theme.accent
                             } else {
                                 theme.text_tertiary
                             })
                             .whitespace_nowrap()
-                            .overflow_x_hidden()
-                            .child(if let Some(err) = last_error.filter(|_| !is_demo) {
-                                SharedString::from(err)
-                            } else {
-                                status_msg
-                            }),
+                            .hover(|s| s.bg(theme.nav_hover).text_color(theme.text_primary))
+                            .tooltip(Tooltip::with_shortcut(
+                                "Sync mailbox now",
+                                sync_sc,
+                                &theme,
+                            ))
+                            .on_click(move |_, _, cx| {
+                                ws_sync.update(cx, |w, cx| w.force_sync(cx));
+                            })
+                            .child(icon(
+                                IconName::Refresh,
+                                px(11.),
+                                if has_err {
+                                    theme.danger
+                                } else if ws.syncing {
+                                    theme.accent
+                                } else {
+                                    theme.text_tertiary
+                                },
+                            ))
+                            .child(sync_label),
                     ),
             )
-            // Right: counts + theme + sync trigger
+            // Right: counts + theme
             .child(
                 h_flex()
                     .gap(px(10.))
@@ -139,33 +189,22 @@ impl Render for StatusBar {
                     )
                     .child(sep())
                     .child(
-                        div()
+                        h_flex()
                             .id("status-theme-cycle")
                             .px(px(5.))
+                            .gap(px(4.))
+                            .items_center()
                             .rounded(theme.radius_sm)
                             .cursor_pointer()
                             .text_size(px(11.))
                             .text_color(theme.text_tertiary)
                             .hover(|s| s.bg(theme.nav_hover).text_color(theme.text_primary))
+                            .tooltip(Tooltip::text("Click to cycle theme", &theme))
                             .on_click(move |_, _, cx| {
                                 ws_theme.update(cx, |w, cx| w.cycle_theme(cx));
                             })
+                            .child(icon(IconName::Palette, px(11.), theme.text_tertiary))
                             .child(theme_name),
-                    )
-                    .child(sep())
-                    .child(
-                        div()
-                            .id("status-sync-now")
-                            .px(px(5.))
-                            .rounded(theme.radius_sm)
-                            .cursor_pointer()
-                            .text_size(px(11.))
-                            .text_color(theme.text_secondary)
-                            .hover(|s| s.bg(theme.nav_hover).text_color(theme.text_primary))
-                            .on_click(move |_, _, cx| {
-                                ws_sync.update(cx, |w, cx| w.force_sync(cx));
-                            })
-                            .child("↻ Sync"),
                     ),
             )
     }

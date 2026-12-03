@@ -1,0 +1,535 @@
+use gpui::{
+    AnyWindowHandle, AppContext, ClipboardItem, Entity, Keystroke, Modifiers, MouseButton,
+    TestAppContext, VisualTestContext, point, px,
+};
+use zem::auth::provider::OAuthProvider;
+use zem::backend::types::{BackendCommand, BackendEvent, EnvelopeSummary};
+use zem::backend::BackendService;
+use zem::config::{AccountSection, Config, EncryptionMode, ImapSection, OAuthSection, SmtpSection};
+use zem::ui::command_palette::{PaletteEntry, build_palette_entries};
+use zem::ui::workspace::{ActiveInput, ActiveRoute, MailFilter, Workspace};
+use zem::ui::ZemApp;
+
+fn test_config() -> Config {
+    Config {
+        account: AccountSection {
+            name: "luke.s.esterhuizen".into(),
+            email: "luke.s.esterhuizen@gmail.com".into(),
+            folder_aliases: Default::default(),
+        },
+        imap: ImapSection {
+            host: "imap.gmail.com".into(),
+            port: 993,
+            encryption: EncryptionMode::Tls,
+            login: "luke.s.esterhuizen@gmail.com".into(),
+            password_command: None,
+        },
+        smtp: Some(SmtpSection {
+            host: "smtp.gmail.com".into(),
+            port: 587,
+            encryption: EncryptionMode::Starttls,
+            login: "luke.s.esterhuizen@gmail.com".into(),
+            password_command: None,
+        }),
+        oauth: Some(OAuthSection {
+            client_id: "test-client-id".into(),
+            client_secret: "test-client-secret".into(),
+            provider: OAuthProvider::Gmail,
+            credentials_file: None,
+            redirect_uri: None,
+        }),
+    }
+}
+
+fn sample_envelopes() -> Vec<EnvelopeSummary> {
+    vec![
+        EnvelopeSummary {
+            id: "10".into(),
+            from: "Spotify <no-reply@spotify.com>".into(),
+            to: "luke@example.com".into(),
+            cc: String::new(),
+            reply_to: String::new(),
+            subject: "Your Spotify login code".into(),
+            date: "2026-12-03".into(),
+            raw_date: "2026-12-03T12:00:00Z".into(),
+            message_id: "<10@spotify.com>".into(),
+            is_read: false,
+        },
+        EnvelopeSummary {
+            id: "11".into(),
+            from: "Reddit <noreply@reddit.com>".into(),
+            to: "luke@example.com".into(),
+            cc: String::new(),
+            reply_to: String::new(),
+            subject: "Here's your Reddit login link".into(),
+            date: "2026-12-02".into(),
+            raw_date: "2026-12-02T12:00:00Z".into(),
+            message_id: "<11@reddit.com>".into(),
+            is_read: true,
+        },
+        EnvelopeSummary {
+            id: "12".into(),
+            from: "GitHub <notifications@github.com>".into(),
+            to: "luke@example.com".into(),
+            cc: String::new(),
+            reply_to: String::new(),
+            subject: "Run failed: pages build".into(),
+            date: "2026-12-01".into(),
+            raw_date: "2026-12-01T12:00:00Z".into(),
+            message_id: "<12@github.com>".into(),
+            is_read: true,
+        },
+    ]
+}
+
+fn setup_real_mailbox_window<'a>(
+    cx: &'a mut TestAppContext,
+) -> (
+    Entity<Workspace>,
+    flume::Receiver<BackendCommand>,
+    &'a mut VisualTestContext,
+    AnyWindowHandle,
+) {
+    cx.update(zem::ui::init_ui);
+    let (cmd_tx, cmd_rx) = flume::unbounded();
+    let (_event_tx, event_rx) = flume::unbounded();
+    let service = BackendService { cmd_tx, event_rx };
+
+    let mut app_entity = None;
+    let (_root, vcx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| ZemApp::new(test_config(), service, window, cx));
+        let ws = app.read(cx).workspace().clone();
+        ws.update(cx, |w, _| {
+            w.persist_config = false;
+        });
+        app_entity = Some(app.clone());
+        gpui_component::Root::new(app, window, cx)
+    });
+    let app = app_entity.unwrap();
+    vcx.run_until_parked();
+
+    let win_handle = vcx.update(|window, _| window.window_handle());
+    let ws = app.read_with(vcx, |app, _| app.workspace().clone());
+    ws.update(vcx, |w, cx| {
+        w.apply_backend_event(BackendEvent::ConnectionReady, cx);
+        w.apply_backend_event(
+            BackendEvent::FoldersLoaded(vec!["INBOX".into(), "Archive".into()]),
+            cx,
+        );
+        w.apply_backend_event(
+            BackendEvent::EnvelopesLoaded {
+                folder: "INBOX".into(),
+                envelopes: sample_envelopes(),
+            },
+            cx,
+        );
+        w.apply_backend_event(
+            BackendEvent::MessageLoaded {
+                folder: "INBOX".into(),
+                uid: "10".into(),
+                body: "Use this Spotify login code: 559588".into(),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    while cmd_rx.try_recv().is_ok() {}
+    (ws, cmd_rx, vcx, win_handle)
+}
+
+fn type_text(vcx: &mut VisualTestContext, win: AnyWindowHandle, text: &str) {
+    for ch in text.chars() {
+        let ks = if ch == ' ' {
+            Keystroke {
+                modifiers: Modifiers::none(),
+                key: "space".into(),
+                key_char: Some(" ".into()),
+            }
+        } else {
+            let s = ch.to_string();
+            Keystroke {
+                modifiers: Modifiers::none(),
+                key: s.to_lowercase(),
+                key_char: Some(s),
+            }
+        };
+        vcx.dispatch_keystroke(win, ks);
+    }
+    vcx.run_until_parked();
+}
+
+fn click_selector(vcx: &mut VisualTestContext, selector: &'static str) {
+    vcx.run_until_parked();
+    let bounds = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("Missing debug_bounds for `{selector}`"));
+    vcx.simulate_click(bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn test_ctrl_k_search_ctrl_a_select_replace_delete_copy_cut_paste(cx: &mut TestAppContext) {
+    let (ws, cmd_rx, vcx, win) = setup_real_mailbox_window(cx);
+
+    // Open Ctrl+K via real keystroke
+    vcx.simulate_keystrokes("ctrl-k");
+    ws.read_with(vcx, |w, _| {
+        assert!(w.command_palette_open);
+        assert_eq!(w.active_input, ActiveInput::CommandPalette);
+    });
+
+    // Type "spotify" and verify email hit + BackendCommand::SearchEmails
+    type_text(vcx, win, "spotify");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.command_palette_query, "spotify");
+        let entries = build_palette_entries(w);
+        assert!(
+            entries
+                .iter()
+                .any(|e| matches!(e, PaletteEntry::Email { envelope, .. } if envelope.id == "10"))
+        );
+    });
+    let mut saw_search = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(cmd, BackendCommand::SearchEmails { ref query, .. } if query == "spotify") {
+            saw_search = true;
+        }
+    }
+    assert!(saw_search, "Typing in Ctrl+K should dispatch BackendCommand::SearchEmails");
+
+    // Ctrl+A selects all, Ctrl+C copies "spotify", typing "r" replaces entire selection
+    vcx.simulate_keystrokes("ctrl-a ctrl-c");
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("spotify")
+    );
+
+    type_text(vcx, win, "r");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.command_palette_query, "r");
+    });
+    type_text(vcx, win, "eddit");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.command_palette_query, "reddit");
+    });
+
+    // Ctrl+A + Backspace clears all, Ctrl+V pastes "spotify", Ctrl+A + Delete clears all
+    vcx.simulate_keystrokes("ctrl-a backspace");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.command_palette_query, "");
+    });
+    vcx.simulate_keystrokes("ctrl-v");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.command_palette_query, "spotify");
+    });
+    vcx.simulate_keystrokes("ctrl-a delete");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.command_palette_query, "");
+    });
+
+    // Type "github", Ctrl+A + Ctrl+X cuts it to clipboard, Ctrl+V pastes it back, Enter opens it
+    type_text(vcx, win, "github");
+    vcx.simulate_keystrokes("ctrl-a ctrl-x");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.command_palette_query, "");
+    });
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("github")
+    );
+    vcx.simulate_keystrokes("ctrl-v enter");
+    ws.read_with(vcx, |w, _| {
+        assert!(!w.command_palette_open);
+        assert_eq!(w.selected_email_uid.as_deref(), Some("12"));
+    });
+}
+
+#[gpui::test]
+fn test_ctrl_k_down_arrow_search_all_mail_and_search_bar_ctrl_a_edge_cases(
+    cx: &mut TestAppContext,
+) {
+    let (ws, cmd_rx, vcx, win) = setup_real_mailbox_window(cx);
+
+    // Ctrl+K -> type "spotify" -> Down arrow selects "Search all mail" -> Enter runs it
+    vcx.simulate_keystrokes("ctrl-k");
+    type_text(vcx, win, "spotify");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.command_palette_query, "spotify", "palette_query should be spotify before down enter");
+    });
+    vcx.simulate_keystrokes("down enter");
+
+    ws.read_with(vcx, |w, _| {
+        assert!(!w.command_palette_open, "palette still open");
+        assert_eq!(
+            w.active_input,
+            ActiveInput::Search,
+            "unexpected active_input; compose_open={}, palette_idx={}, search_query={:?}",
+            w.compose.open,
+            w.command_palette_index,
+            w.search_query
+        );
+        assert_eq!(w.search_query, "spotify");
+        assert_eq!(w.visible_count(), 1);
+    });
+
+    // Server returns an archived hit for "spotify"
+    ws.update(vcx, |w, cx| {
+        w.apply_backend_event(
+            BackendEvent::SearchResults {
+                query: "spotify".into(),
+                results: vec![(
+                    "Archive".into(),
+                    EnvelopeSummary {
+                        id: "99".into(),
+                        from: "Spotify <no-reply@spotify.com>".into(),
+                        to: "luke@example.com".into(),
+                        cc: String::new(),
+                        reply_to: String::new(),
+                        subject: "Archived Spotify receipt".into(),
+                        date: "2026-11-01".into(),
+                        raw_date: "2026-11-01T12:00:00Z".into(),
+                        message_id: "<99@spotify.com>".into(),
+                        is_read: true,
+                    },
+                )],
+                from_server: true,
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.visible_count(), 2);
+    });
+
+    // In Search bar: Ctrl+A selects "spotify", typing "reddit login" (with space!) replaces it completely
+    vcx.simulate_keystrokes("ctrl-a");
+    type_text(vcx, win, "reddit login");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.search_query, "reddit login");
+        assert_eq!(w.visible_count(), 1);
+        assert_eq!(w.visible_envelope_at(0).map(|e| e.id.as_str()), Some("11"));
+    });
+
+    // Mid-word cursor editing with Left arrow + Undo (Ctrl+Z) powered by gpui-component InputState
+    vcx.simulate_keystrokes("left left left left left");
+    type_text(vcx, win, "X");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.search_query, "reddit Xlogin");
+    });
+    vcx.simulate_keystrokes("backspace");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.search_query, "reddit login");
+    });
+
+    // Enter submits server search and selects first result
+    while cmd_rx.try_recv().is_ok() {}
+    vcx.simulate_keystrokes("enter");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.selected_email_uid.as_deref(), Some("11"));
+    });
+
+    // First Escape blurs search input; second Escape clears search query and restores all 3 emails
+    vcx.simulate_keystrokes("escape");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.active_input, ActiveInput::None);
+        assert_eq!(w.search_query, "reddit login");
+    });
+    vcx.simulate_keystrokes("escape");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.search_query, "");
+        assert_eq!(w.visible_count(), 3);
+    });
+}
+
+#[gpui::test]
+fn test_real_mouse_clicks_title_bar_search_clear_palette_and_unread_filter(
+    cx: &mut TestAppContext,
+) {
+    let (ws, _cmd_rx, vcx, win) = setup_real_mailbox_window(cx);
+
+    // Click Search box -> type "github" -> click Clear button
+    click_selector(vcx, "title-search-box");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.active_input, ActiveInput::Search);
+    });
+
+    type_text(vcx, win, "github");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.search_query, "github");
+        assert_eq!(w.visible_count(), 1);
+    });
+
+    click_selector(vcx, "search-clear-btn");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.search_query, "");
+        assert_eq!(w.visible_count(), 3);
+    });
+
+    // Click Ctrl+K pill inside search box -> opens Command Palette (not stolen by search box)
+    click_selector(vcx, "title-palette-btn");
+    ws.read_with(vcx, |w, _| {
+        assert!(w.command_palette_open);
+        assert_eq!(w.active_input, ActiveInput::CommandPalette);
+    });
+
+    // Click first item in Command Palette ("New Message" -> opens Compose)
+    click_selector(vcx, "cmd-item-0");
+    ws.read_with(vcx, |w, _| {
+        assert!(!w.command_palette_open);
+        assert!(w.compose.open);
+    });
+    vcx.simulate_keystrokes("escape");
+
+    // Click Unread / All segmented filter buttons
+    click_selector(vcx, "filter-unread");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.filter, MailFilter::Unread);
+        assert_eq!(w.visible_count(), 1);
+    });
+    click_selector(vcx, "filter-all");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.filter, MailFilter::All);
+        assert_eq!(w.visible_count(), 3);
+    });
+}
+
+#[gpui::test]
+fn test_find_in_email_and_compose_ctrl_a_tab_shift_tab_and_overlay_switching(
+    cx: &mut TestAppContext,
+) {
+    let (ws, _cmd_rx, vcx, win) = setup_real_mailbox_window(cx);
+
+    // Ctrl+F opens Find in Email -> type -> Ctrl+A + Backspace -> type -> Esc
+    vcx.simulate_keystrokes("ctrl-f");
+    type_text(vcx, win, "login");
+    ws.read_with(vcx, |w, _| {
+        assert!(w.email_find_open);
+        assert_eq!(w.active_input, ActiveInput::FindInEmail);
+        assert_eq!(w.email_find_query, "login");
+    });
+    vcx.simulate_keystrokes("ctrl-a backspace");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.email_find_query, "");
+    });
+    type_text(vcx, win, "559588");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.email_find_query, "559588");
+    });
+    vcx.simulate_keystrokes("escape");
+    ws.read_with(vcx, |w, _| {
+        assert!(!w.email_find_open);
+        assert_eq!(w.active_input, ActiveInput::None);
+    });
+
+    // Ctrl+N opens Compose -> Ctrl+A replace To -> Tab -> Subject -> Tab -> Body -> Shift+Tab -> Ctrl+A Delete
+    vcx.simulate_keystrokes("ctrl-n");
+    type_text(vcx, win, "alice@test.com");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.compose.to, "alice@test.com", "compose.to after first type_text");
+    });
+    vcx.simulate_keystrokes("ctrl-a");
+    type_text(vcx, win, "bob@test.com");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.compose.to, "bob@test.com", "compose.to after ctrl-a + bob");
+    });
+    vcx.simulate_keystrokes("tab");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.active_input, ActiveInput::ComposeSubject, "after first tab");
+    });
+    type_text(vcx, win, "Hello");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.compose.subject, "Hello", "after typing Hello");
+    });
+    vcx.simulate_keystrokes("tab");
+    type_text(vcx, win, "Line 1");
+    vcx.simulate_keystrokes("enter");
+    type_text(vcx, win, "Line 2");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.active_input, ActiveInput::ComposeBody, "before shift-tab");
+        assert_eq!(w.compose.body, "Line 1\nLine 2", "body before shift-tab");
+    });
+    vcx.simulate_keystrokes("shift-tab");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.active_input, ActiveInput::ComposeSubject, "after shift-tab");
+    });
+    vcx.simulate_keystrokes("ctrl-a delete");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.compose.to, "bob@test.com");
+        assert_eq!(w.compose.subject, "");
+        assert_eq!(w.compose.body, "Line 1\nLine 2");
+        assert_eq!(w.active_input, ActiveInput::ComposeSubject);
+    });
+    vcx.simulate_keystrokes("escape");
+
+    // Overlay mutual exclusion: Ctrl+K then Ctrl+N closes palette and opens Compose cleanly
+    vcx.simulate_keystrokes("ctrl-k ctrl-n");
+    ws.read_with(vcx, |w, _| {
+        assert!(!w.command_palette_open);
+        assert!(w.compose.open);
+        assert_eq!(w.active_input, ActiveInput::ComposeTo);
+    });
+    vcx.simulate_keystrokes("escape");
+
+    // '/' opens search bar, Ctrl+Backspace deletes last word, Ctrl+A + Backspace clears all
+    vcx.write_to_clipboard(ClipboardItem::new_string("unused".into()));
+    vcx.simulate_keystrokes("/");
+    type_text(vcx, win, "reddit login");
+    vcx.simulate_keystrokes("ctrl-backspace");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.search_query, "reddit ");
+    });
+    vcx.simulate_keystrokes("ctrl-a backspace");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.search_query, "");
+        assert_eq!(w.active_route, ActiveRoute::Mail);
+    });
+}
+
+#[gpui::test]
+fn test_title_bar_drag_and_window_controls_do_not_swallow_mouse_down(cx: &mut TestAppContext) {
+    let (ws, _cmd_rx, vcx, _win) = setup_real_mailbox_window(cx);
+    vcx.run_until_parked();
+
+    let drag_bounds = vcx
+        .debug_bounds("titlebar-drag-region")
+        .expect("Missing debug_bounds for titlebar-drag-region");
+    let min_bounds = vcx
+        .debug_bounds("win-btn-min")
+        .expect("Missing debug_bounds for win-btn-min");
+    let max_bounds = vcx
+        .debug_bounds("win-btn-max")
+        .expect("Missing debug_bounds for win-btn-max");
+    let close_bounds = vcx
+        .debug_bounds("win-btn-close")
+        .expect("Missing debug_bounds for win-btn-close");
+
+    // Drag region & window control buttons sit outside `zem-workspace-body`'s `track_focus`,
+    // so clicking them must NEVER trigger focus-transfer `prevent_default()` that would swallow
+    // Windows `WM_NCLBUTTONDOWN` (HTCAPTION / HTMINBUTTON / HTMAXBUTTON / HTCLOSE).
+    let non_client_points = [
+        (
+            "titlebar-drag-region",
+            point(drag_bounds.left() + px(24.), drag_bounds.center().y),
+        ),
+        ("win-btn-min", min_bounds.center()),
+        ("win-btn-max", max_bounds.center()),
+        ("win-btn-close", close_bounds.center()),
+    ];
+
+    for (label, pos) in non_client_points {
+        vcx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::none());
+        let prevented = vcx.update(|window, _| window.default_prevented());
+        assert!(
+            !prevented,
+            "{label} MouseDown must not call window.prevent_default()"
+        );
+        vcx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::none());
+    }
+
+    // Interactive title bar controls (like title-search-box) still handle clicks properly
+    click_selector(vcx, "title-search-box");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.active_input, ActiveInput::Search);
+    });
+}

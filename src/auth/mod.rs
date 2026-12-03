@@ -10,7 +10,10 @@ pub enum AuthEvent {
     /// Progress status update.
     Status(String),
     /// Authentication succeeded — tokens stored in keyring / token store.
-    Success { email: String },
+    Success {
+        email: String,
+        tokens: token_store::Tokens,
+    },
     /// Authentication failed.
     Failed(String),
 }
@@ -58,7 +61,10 @@ impl AuthService {
                     let _ = event_tx.send(AuthEvent::Status("Saving credentials…".into()));
                     match token_store::save_tokens(&real_email, &tokens) {
                         Ok(()) => {
-                            let _ = event_tx.send(AuthEvent::Success { email: real_email });
+                            let _ = event_tx.send(AuthEvent::Success {
+                                email: real_email,
+                                tokens,
+                            });
                         }
                         Err(e) => {
                             let _ = event_tx.send(AuthEvent::Failed(format!(

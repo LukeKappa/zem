@@ -1,13 +1,18 @@
 use gpui::prelude::*;
 use gpui::*;
 
-use super::workspace::{ActiveRoute, MailFilter, Workspace, sender_display_name};
+use super::icons::{IconName, icon};
+use super::tooltip::Tooltip;
+use super::workspace::{
+    ActiveRoute, MailFilter, Workspace, current_utc_ymd, folder_display_name, format_display_date,
+    sender_display_name, truncate_ellipsis,
+};
 use super::{h_flex, v_flex};
 
 /// Fixed row height used by GPUI's `uniform_list` for O(1) viewport virtualization.
 const EMAIL_ROW_HEIGHT: Pixels = px(58.);
 
-/// FluxDown-styled virtualized email list pane sitting on the base `background` layer.
+/// Virtualized email list pane sitting on the base `background` layer.
 ///
 /// Uses `gpui::uniform_list` so only the ~12–18 rows currently visible inside the viewport
 /// are laid out and painted per frame, keeping RAM flat even on 50,000+ message mailboxes.
@@ -15,17 +20,34 @@ pub struct EmailList {
     workspace: Entity<Workspace>,
     scroll_handle: UniformListScrollHandle,
     last_folder: String,
+    last_selected_uid: Option<String>,
 }
 
 impl EmailList {
     pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
-        let last_folder = workspace.read(cx).selected_folder.clone();
+        let (last_folder, last_selected_uid) = {
+            let ws = workspace.read(cx);
+            (ws.selected_folder.clone(), ws.selected_email_uid.clone())
+        };
         cx.observe(&workspace, |this, ws, cx| {
-            let folder = ws.read(cx).selected_folder.clone();
+            let (folder, selected_uid, selected_vis_ix) = {
+                let ws_ref = ws.read(cx);
+                (
+                    ws_ref.selected_folder.clone(),
+                    ws_ref.selected_email_uid.clone(),
+                    ws_ref.selected_visible_index(),
+                )
+            };
             if this.last_folder != folder {
                 this.last_folder = folder;
                 this.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+            } else if this.last_selected_uid != selected_uid {
+                if let Some(vis_ix) = selected_vis_ix {
+                    this.scroll_handle
+                        .scroll_to_item(vis_ix, ScrollStrategy::Center);
+                }
             }
+            this.last_selected_uid = selected_uid;
             cx.notify();
         })
         .detach();
@@ -33,6 +55,7 @@ impl EmailList {
             workspace,
             scroll_handle: UniformListScrollHandle::new(),
             last_folder,
+            last_selected_uid,
         }
     }
 }
@@ -41,24 +64,34 @@ impl Render for EmailList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let theme = ws.theme.clone();
+        let today_ymd = current_utc_ymd();
         let visible_count = ws.visible_count();
-        let show_load_more =
-            ws.active_route == ActiveRoute::Mail && ws.has_more_pages && !ws.is_demo_mode;
+        let search_active = !ws.search_query.trim().is_empty();
+        let searching = ws.searching;
+        let show_load_more = ws.active_route == ActiveRoute::Mail
+            && ws.has_more_pages
+            && !ws.is_demo_mode
+            && !search_active;
         let total_rows = visible_count + usize::from(show_load_more);
         let folder_title: SharedString = if ws.active_route == ActiveRoute::Starred {
             "Starred".into()
-        } else if ws.selected_folder.eq_ignore_ascii_case("INBOX") {
-            "Inbox".into()
         } else {
-            ws.selected_folder.clone().into()
+            folder_display_name(&ws.selected_folder).into()
         };
         let filter_label: Option<&'static str> = match ws.filter {
             MailFilter::All => None,
             MailFilter::Unread => Some("Unread"),
             MailFilter::Starred => Some("Starred"),
         };
-        let search_active = !ws.search_query.trim().is_empty();
-        let count_label: SharedString = if show_load_more {
+        let count_label: SharedString = if search_active {
+            if searching {
+                "Searching…".into()
+            } else if visible_count == 1 {
+                "1 result".into()
+            } else {
+                format!("{visible_count} results").into()
+            }
+        } else if show_load_more {
             format!("{visible_count}+").into()
         } else {
             format!("{visible_count}").into()
@@ -72,12 +105,7 @@ impl Render for EmailList {
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(22.))
-                        .text_color(theme.text_tertiary)
-                        .child("✉"),
-                )
+                .child(icon(IconName::Mail, px(24.), theme.text_tertiary))
                 .child(
                     div()
                         .text_size(px(13.))
@@ -113,7 +141,8 @@ impl Render for EmailList {
                         let visible_len = ws_ref.visible_count();
                         let has_more = ws_ref.active_route == ActiveRoute::Mail
                             && ws_ref.has_more_pages
-                            && !ws_ref.is_demo_mode;
+                            && !ws_ref.is_demo_mode
+                            && ws_ref.search_query.trim().is_empty();
                         has_more && !ws_ref.loading_more && range.end + 15 >= visible_len
                     };
 
@@ -159,21 +188,24 @@ impl Render for EmailList {
                             continue;
                         }
 
-                        let Some(env) = ws_ref.visible_envelope_at(ix) else {
+                        let Some((row_folder, env)) = ws_ref.visible_envelope_with_folder_at(ix) else {
                             continue;
                         };
+                        let row_folder = row_folder.to_string();
 
                         let is_selected = selected_uid == Some(env.id.as_str());
                         let is_unread = !env.is_read;
                         let is_starred = ws_ref.starred_uids.contains(&env.id);
 
-                        let sender: SharedString = sender_display_name(&env.from).into();
+                        let sender: SharedString =
+                            truncate_ellipsis(&sender_display_name(&env.from), 28).into();
                         let subject: SharedString = if env.subject.trim().is_empty() {
                             "(No Subject)".into()
                         } else {
-                            env.subject.clone().into()
+                            truncate_ellipsis(&env.subject, 44).into()
                         };
-                        let date: SharedString = env.date.clone().into();
+                        let date: SharedString =
+                            format_display_date(&env.raw_date, &env.date, today_ymd).into();
                         let uid_select = env.id.clone();
                         let uid_star = env.id.clone();
                         let ws_select = ws_for_list.clone();
@@ -194,7 +226,9 @@ impl Render for EmailList {
                             .when(is_selected, |s| s.bg(list_theme.nav_selected))
                             .when(!is_selected, |s| s.hover(|h| h.bg(list_theme.row_hover)))
                             .on_click(move |_, _, cx| {
-                                ws_select.update(cx, |w, cx| w.select_email(uid_select.clone(), cx));
+                                ws_select.update(cx, |w, cx| {
+                                    w.select_email_in_folder(row_folder.clone(), uid_select.clone(), cx)
+                                });
                             });
 
                         if is_selected {
@@ -231,13 +265,15 @@ impl Render for EmailList {
                                     .child(
                                         div()
                                             .id(("email-star", ix))
-                                            .text_size(px(11.5))
-                                            .text_color(if is_starred {
-                                                list_theme.warning
-                                            } else {
-                                                list_theme.text_tertiary
-                                            })
                                             .cursor_pointer()
+                                            .tooltip(Tooltip::text(
+                                                if is_starred {
+                                                    "Remove Star"
+                                                } else {
+                                                    "Star Message"
+                                                },
+                                                &list_theme,
+                                            ))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })
@@ -246,7 +282,19 @@ impl Render for EmailList {
                                                     w.toggle_star(&uid_star, cx);
                                                 });
                                             })
-                                            .child(if is_starred { "★" } else { "☆" }),
+                                            .child(icon(
+                                                if is_starred {
+                                                    IconName::StarFilled
+                                                } else {
+                                                    IconName::Star
+                                                },
+                                                px(12.),
+                                                if is_starred {
+                                                    list_theme.warning
+                                                } else {
+                                                    list_theme.text_tertiary
+                                                },
+                                            )),
                                     ),
                             )
                             .child(
@@ -290,6 +338,7 @@ impl Render for EmailList {
                                     .child(
                                         div()
                                             .w_full()
+                                            .min_w_0()
                                             .overflow_x_hidden()
                                             .whitespace_nowrap()
                                             .text_size(px(12.5))
@@ -326,7 +375,7 @@ impl Render for EmailList {
             .bg(theme.background)
             .border_r_1()
             .border_color(theme.hairline)
-            // Compact FluxDown pane header
+            // Compact pane header
             .child(
                 h_flex()
                     .w_full()

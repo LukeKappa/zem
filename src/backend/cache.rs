@@ -262,6 +262,81 @@ impl EmailCache {
         result
     }
 
+    /// Search cached envelopes and message bodies across all folders.
+    /// Every whitespace-separated token must match subject, sender, recipient, or cached body.
+    pub fn search_envelopes(&self, query: &str, limit: usize) -> Vec<(String, EnvelopeSummary)> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .take(6)
+            .collect();
+        if terms.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+
+        let mut sql = String::from(
+            "SELECT e.folder, e.uid, e.sender, e.subject, e.date, e.is_read, \
+             e.recipient, e.cc, e.reply_to, e.message_id, e.raw_date \
+             FROM envelopes e \
+             LEFT JOIN messages m ON m.uid = e.uid AND m.folder = e.folder \
+             WHERE 1=1",
+        );
+
+        let mut patterns: Vec<String> = Vec::with_capacity(terms.len());
+        for (i, term) in terms.iter().enumerate() {
+            let p = i + 1;
+            sql.push_str(&format!(
+                " AND (LOWER(e.subject) LIKE ?{p} \
+                 OR LOWER(e.sender) LIKE ?{p} \
+                 OR LOWER(e.recipient) LIKE ?{p} \
+                 OR LOWER(COALESCE(m.body, '')) LIKE ?{p})"
+            ));
+            let escaped = term
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            patterns.push(format!("%{escaped}%"));
+        }
+
+        let limit_idx = terms.len() + 1;
+        sql.push_str(&format!(
+            " ORDER BY e.raw_date DESC, e.uid DESC LIMIT ?{limit_idx}"
+        ));
+
+        let mut stmt = match self.conn.prepare(&sql) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut param_values: Vec<rusqlite::types::Value> =
+            patterns.into_iter().map(rusqlite::types::Value::Text).collect();
+        param_values.push(rusqlite::types::Value::Integer(limit as i64));
+
+        let mut result = Vec::with_capacity(limit.min(100));
+        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(param_values), |row| {
+            let folder: String = row.get(0)?;
+            let env = EnvelopeSummary {
+                id: row.get(1)?,
+                from: row.get(2)?,
+                subject: row.get(3)?,
+                date: row.get(4)?,
+                is_read: row.get::<_, i32>(5)? != 0,
+                to: row.get::<_, String>(6).unwrap_or_default(),
+                cc: row.get::<_, String>(7).unwrap_or_default(),
+                reply_to: row.get::<_, String>(8).unwrap_or_default(),
+                message_id: row.get::<_, String>(9).unwrap_or_default(),
+                raw_date: row.get::<_, String>(10).unwrap_or_default(),
+            };
+            Ok((folder, env))
+        }) {
+            for r in rows.flatten() {
+                result.push(r);
+            }
+        }
+        result
+    }
+
     // ── Messages ──────────────────────────────────────────────────
 
     pub fn save_message(&self, folder: &str, uid: &str, body: &str) -> Result<(), String> {
@@ -289,6 +364,16 @@ impl EmailCache {
         tx.execute("DELETE FROM envelopes WHERE uid = ?1 AND folder = ?2", params![uid, folder])
             .map_err(|e| format!("delete env: {e}"))?;
         tx.commit().map_err(|e| format!("commit: {e}"))?;
+        Ok(())
+    }
+
+    pub fn set_envelope_read(&self, folder: &str, uid: &str, is_read: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE envelopes SET is_read = ?1 WHERE uid = ?2 AND folder = ?3",
+                params![is_read as i32, uid, folder],
+            )
+            .map_err(|e| format!("set read: {e}"))?;
         Ok(())
     }
 

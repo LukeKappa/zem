@@ -214,3 +214,150 @@ async fn test_send_email_queues_draft_when_offline() {
     assert_eq!(drafts.len(), 1, "Draft should be queued because offline");
     assert_eq!(drafts[0].1.subject, "Hello");
 }
+
+#[tokio::test]
+async fn test_sign_out_clears_cache_and_emits_signed_out() {
+    let (cmd_tx, event_rx, cache) = setup_worker_offline().await;
+    cache.save_folders(&["INBOX".into(), "Sent".into()]).unwrap();
+    cache.save_message("INBOX", "1", "secret-body").unwrap();
+
+    cmd_tx
+        .send(BackendCommand::SignOut {
+            email: "test-signout-nonexistent@example.com".into(),
+        })
+        .unwrap();
+
+    let mut got_signed_out = false;
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(Duration::from_millis(5000), event_rx.recv_async()).await
+    {
+        match event {
+            BackendEvent::SignedOut => {
+                got_signed_out = true;
+                break;
+            }
+            BackendEvent::FoldersLoaded(_) | BackendEvent::Status(_) | BackendEvent::Error(_) => {
+                continue;
+            }
+            other => panic!("Unexpected event during sign out: {:?}", other),
+        }
+    }
+
+    assert!(got_signed_out, "Did not receive SignedOut event");
+    assert!(cache.load_folders().is_empty(), "Folders cache should be cleared on sign out");
+    assert!(
+        cache.load_message("INBOX", "1").is_none(),
+        "Message cache should be cleared on sign out"
+    );
+}
+
+#[tokio::test]
+async fn test_switch_account_clears_previous_account_cache() {
+    let (cmd_tx, event_rx, cache) = setup_worker_offline().await;
+    cache.save_folders(&["INBOX".into(), "OldAccountLabel".into()]).unwrap();
+    cache.save_message("INBOX", "42", "old-account-body").unwrap();
+
+    let new_cfg = Config {
+        account: AccountSection {
+            name: "other".into(),
+            email: "other@example.com".into(),
+            folder_aliases: Default::default(),
+        },
+        imap: ImapSection {
+            host: "127.0.0.1".into(),
+            port: 1, // fails fast locally
+            encryption: zem::config::EncryptionMode::None,
+            login: "other@example.com".into(),
+            password_command: None,
+        },
+        smtp: None,
+        oauth: None,
+    };
+
+    let tokens = zem::auth::token_store::Tokens {
+        access_token: "dummy-access".into(),
+        refresh_token: None,
+        email: Some("other@example.com".into()),
+    };
+
+    cmd_tx
+        .send(BackendCommand::SwitchAccount {
+            config: new_cfg,
+            tokens,
+        })
+        .unwrap();
+
+    let mut saw_error_or_ready = false;
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(Duration::from_millis(5000), event_rx.recv_async()).await
+    {
+        match event {
+            BackendEvent::Error(_) | BackendEvent::ConnectionReady => {
+                saw_error_or_ready = true;
+                break;
+            }
+            _ => continue,
+        }
+    }
+
+    assert!(saw_error_or_ready, "Expected worker to process SwitchAccount");
+    assert!(
+        cache.load_folders().is_empty(),
+        "Old account folders should be cleared when switching accounts"
+    );
+    assert!(
+        cache.load_message("INBOX", "42").is_none(),
+        "Old account messages should be cleared when switching accounts"
+    );
+}
+
+#[tokio::test]
+async fn test_search_emails_serves_cache_matches() {
+    let (cmd_tx, event_rx, cache) = setup_worker_offline().await;
+    cache
+        .save_envelopes(
+            "INBOX",
+            &[EnvelopeSummary {
+                id: "501".into(),
+                from: "Reddit <noreply@reddit.com>".into(),
+                to: "me@example.com".into(),
+                cc: String::new(),
+                reply_to: String::new(),
+                subject: "Here's your Reddit login link".into(),
+                date: "2026-12-03".into(),
+                raw_date: "2026-12-03T10:00:00Z".into(),
+                message_id: "<501@reddit.com>".into(),
+                is_read: false,
+            }],
+        )
+        .unwrap();
+
+    cmd_tx
+        .send(BackendCommand::SearchEmails {
+            folder: "INBOX".into(),
+            query: "reddit".into(),
+            search_server: false,
+        })
+        .unwrap();
+
+    let mut found = None;
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(Duration::from_millis(3000), event_rx.recv_async()).await
+    {
+        if let BackendEvent::SearchResults {
+            query,
+            results,
+            from_server,
+        } = event
+        {
+            found = Some((query, results, from_server));
+            break;
+        }
+    }
+
+    let (query, results, from_server) = found.expect("Did not receive SearchResults event");
+    assert_eq!(query, "reddit");
+    assert!(from_server);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].1.id, "501");
+}

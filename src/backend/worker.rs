@@ -2,6 +2,7 @@ use email::backend::context::BackendContext;
 use email::backend::BackendBuilder;
 use email::envelope::list::{ListEnvelopes, ListEnvelopesOptions};
 use email::envelope::SingleId;
+use email::search_query::{SearchEmailsQuery, filter::SearchEmailsFilterQuery};
 use email::folder::list::ListFolders;
 use email::message::get::GetMessages;
 use email::message::send::SendMessage;
@@ -11,6 +12,7 @@ use email::smtp::SmtpContextSync;
 use email::backend::Backend;
 use email::flag::{Flag, Flags};
 use email::flag::add::AddFlags;
+use email::flag::remove::RemoveFlags;
 use email::imap::ImapContext;
 use tokio::sync::oneshot;
 
@@ -23,56 +25,113 @@ use super::connection::{build_account_config, build_imap_context, build_smtp_bac
 use super::types::{BackendCommand, BackendEvent, EnvelopeSummary, Draft};
 
 const MAX_BACKOFF: u64 = 60;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Number of envelopes fetched per IMAP page to keep RAM and network latency bounded.
-pub const ENVELOPE_PAGE_SIZE: usize = 100;
+pub const ENVELOPE_PAGE_SIZE: usize = 50;
 
 struct IdleTask {
-    stop_tx: Option<oneshot::Sender<()>>,
+    watch_tx: Option<tokio::sync::watch::Sender<Option<String>>>,
+    active_ctx: Option<std::sync::Arc<ImapContext>>,
 }
 
 impl IdleTask {
-    fn new() -> Self { Self { stop_tx: None } }
+    fn new() -> Self {
+        Self {
+            watch_tx: None,
+            active_ctx: None,
+        }
+    }
 
-    fn restart(&mut self, imap_ctx: std::sync::Arc<ImapContext>, folder: String, wake_tx: flume::Sender<()>) {
-        if let Some(stop) = self.stop_tx.take() {
-            let _ = stop.send(());
+    fn set_folder(
+        &mut self,
+        imap_ctx: std::sync::Arc<ImapContext>,
+        folder: String,
+        wake_tx: flume::Sender<()>,
+    ) {
+        if let (Some(prev_ctx), Some(tx)) = (&self.active_ctx, &self.watch_tx) {
+            if std::sync::Arc::ptr_eq(prev_ctx, &imap_ctx) {
+                let _ = tx.send(Some(folder));
+                return;
+            }
         }
 
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-        self.stop_tx = Some(stop_tx);
+        self.stop();
+
+        let (watch_tx, mut watch_rx) = tokio::sync::watch::channel(Some(folder));
+        self.watch_tx = Some(watch_tx);
+        self.active_ctx = Some(imap_ctx.clone());
 
         tokio::spawn(async move {
             loop {
-                if stop_rx.try_recv().is_ok() { break; }
+                let target = watch_rx.borrow_and_update().clone();
+                let Some(folder) = target else {
+                    break;
+                };
+
                 let mut client = imap_ctx.client().await;
-                // email-lib's examine_mailbox takes impl ToString and handles utf7-imap internally or we just pass the string
-                if client.examine_mailbox(folder.clone()).await.is_err() { break; }
+                let examine_ok = tokio::time::timeout(
+                    OP_TIMEOUT,
+                    client.examine_mailbox(folder.clone()),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                if !examine_ok {
+                    break;
+                }
 
                 let (idle_stop_tx, mut idle_stop_rx) = oneshot::channel();
-                
-                tokio::select! {
-                    res = client.idle(&mut idle_stop_rx) => {
-                        let _ = wake_tx.send(());
-                        if res.is_err() { break; }
+                let mut rx_trigger = watch_rx.clone();
+                let trigger = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = rx_trigger.changed() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1500)) => {}
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1500)) => {
-                        let _ = idle_stop_tx.send(());
-                        let _ = wake_tx.send(());
-                    }
-                    _ = &mut stop_rx => {
-                        let _ = idle_stop_tx.send(());
-                        break;
-                    }
+                    let _ = idle_stop_tx.send(());
+                });
+
+                // Await `client.idle` to completion so `email-lib` always sends IMAP `DONE`
+                // before the pooled `MutexGuard<ImapClient>` is dropped.
+                let res = client.idle(&mut idle_stop_rx).await;
+                trigger.abort();
+
+                if res.is_ok() {
+                    let _ = wake_tx.send(());
+                }
+                if watch_rx.borrow().is_none() {
+                    break;
                 }
             }
         });
     }
 
     fn stop(&mut self) {
-        if let Some(stop) = self.stop_tx.take() {
-            let _ = stop.send(());
+        if let Some(tx) = self.watch_tx.take() {
+            let _ = tx.send(None);
         }
+        self.active_ctx = None;
     }
+}
+
+fn spawn_smtp_connect(
+    generation: u64,
+    config: Config,
+    account_config: std::sync::Arc<email::account::config::AccountConfig>,
+    event_tx: flume::Sender<BackendEvent>,
+    tokens: Option<Tokens>,
+    smtp_tx: flume::Sender<(u64, Option<Backend<SmtpContextSync>>)>,
+) {
+    tokio::spawn(async move {
+        let smtp = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            build_smtp_backend(&config, account_config, &event_tx, tokens.as_ref()),
+        )
+        .await
+        .ok()
+        .flatten();
+        let _ = smtp_tx.send((generation, smtp));
+    });
 }
 
 /// Main async worker loop that processes commands from the UI.
@@ -86,30 +145,38 @@ pub async fn worker_loop(
     cache: Option<EmailCache>,
 ) {
     let mut account_config = build_account_config(&config);
+    let mut signed_out = !config.has_account() && initial_tokens.is_none();
 
     // ── Initial connection ─────────────────────────────────────────
-    let (imap_ctx, account_config_ref) =
-        build_imap_context(&config, account_config.clone(), initial_tokens.as_ref());
-    let mut imap_backend = BackendBuilder::new(account_config_ref, imap_ctx)
-        .build()
+    let mut imap_backend = if !signed_out {
+        let (imap_ctx, account_config_ref) =
+            build_imap_context(&config, account_config.clone(), initial_tokens.as_ref());
+        let mut backend = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            BackendBuilder::new(account_config_ref, imap_ctx).build(),
+        )
         .await
-        .ok();
+        .ok()
+        .and_then(|res| res.ok());
 
-    // If initial IMAP connect failed and we have an OAuth refresh token, refresh and retry once.
-    if imap_backend.is_none() {
-        if let Some(refreshed) = try_refresh_tokens(&config, initial_tokens.as_ref(), &event_tx).await {
-            initial_tokens = Some(refreshed);
-            let (imap_ctx, account_config_ref) =
-                build_imap_context(&config, account_config.clone(), initial_tokens.as_ref());
-            imap_backend = BackendBuilder::new(account_config_ref, imap_ctx)
-                .build()
+        // If initial IMAP connect failed and we have an OAuth refresh token, refresh and retry once.
+        if backend.is_none() {
+            if let Some(refreshed) =
+                try_refresh_tokens(&config, initial_tokens.as_ref(), &event_tx).await
+            {
+                initial_tokens = Some(refreshed);
+                let (imap_ctx, account_config_ref) =
+                    build_imap_context(&config, account_config.clone(), initial_tokens.as_ref());
+                backend = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    BackendBuilder::new(account_config_ref, imap_ctx).build(),
+                )
                 .await
-                .ok();
+                .ok()
+                .and_then(|res| res.ok());
+            }
         }
-    }
-
-    let mut smtp_backend = if imap_backend.is_some() {
-        build_smtp_backend(&config, account_config.clone(), &event_tx, initial_tokens.as_ref()).await
+        backend
     } else {
         None
     };
@@ -117,19 +184,32 @@ pub async fn worker_loop(
     // Track the currently selected folder for smarter syncing.
     let mut active_folder = String::from("INBOX");
 
-    // Reconnect backoff state.
+    // Reconnect backoff & async SMTP state.
     let mut backoff_secs: u64 = 1;
+    let mut next_reconnect_at: Option<tokio::time::Instant> = None;
+    let (smtp_tx, smtp_rx) = flume::unbounded::<(u64, Option<Backend<SmtpContextSync>>)>();
+    let mut conn_generation: u64 = 0;
+    let mut smtp_backend: Option<Backend<SmtpContextSync>> = None;
 
     if imap_backend.is_some() {
         let _ = event_tx.send(BackendEvent::ConnectionReady);
-        handle_list_folders(imap_backend.as_ref().unwrap(), &event_tx, cache.as_ref()).await;
+        let imap = imap_backend.as_ref().unwrap();
+        handle_list_folders(imap, &event_tx, cache.as_ref()).await;
+        handle_list_envelopes(imap, &event_tx, &active_folder, cache.as_ref()).await;
 
-        // Auto-flush pending actions on initial connect
-        sync_state(imap_backend.as_ref().unwrap(), &event_tx, cache.as_ref()).await;
-        flush_drafts(&smtp_backend, &event_tx, cache.as_ref()).await;
+        conn_generation += 1;
+        spawn_smtp_connect(
+            conn_generation,
+            config.clone(),
+            account_config.clone(),
+            event_tx.clone(),
+            initial_tokens.clone(),
+            smtp_tx.clone(),
+        );
 
+        sync_state(imap, &event_tx, cache.as_ref(), &config).await;
         backoff_secs = 1; // reset on success
-    } else {
+    } else if !signed_out {
         // No IMAP connection yet — serve cached data
         if let Some(c) = cache.as_ref() {
             let cached_folders = c.load_folders();
@@ -140,18 +220,27 @@ pub async fn worker_loop(
     }
 
     // ── Command loop ───────────────────────────────────────────────
-    // Sync the active folder every 120 seconds (vs old 600s).
-    let mut sync_interval = tokio::time::interval(std::time::Duration::from_secs(120));
+    // Sync the active folder every 120 seconds (start after 120s so startup doesn't double-tick).
+    let mut sync_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(120),
+    );
 
     let (idle_tx, idle_rx) = flume::unbounded();
     let mut idle_task = IdleTask::new();
 
     if let Some(ref imap) = imap_backend {
-        idle_task.restart(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+        idle_task.set_folder(imap.context.clone(), active_folder.clone(), idle_tx.clone());
     }
 
     loop {
         tokio::select! {
+            Ok((generation, smtp)) = smtp_rx.recv_async() => {
+                if generation == conn_generation && !signed_out {
+                    smtp_backend = smtp;
+                    flush_drafts(&smtp_backend, &event_tx, cache.as_ref()).await;
+                }
+            }
             _ = idle_rx.recv_async() => {
                 if let Some(ref imap) = imap_backend {
                     let _ = event_tx.send(BackendEvent::Status("New mail arrived (IDLE)".into()));
@@ -160,19 +249,32 @@ pub async fn worker_loop(
             }
             _ = sync_interval.tick() => {
                 if let Some(ref imap) = imap_backend {
-                    // Periodic sync: flush pending + refresh active folder
-                    sync_state(imap, &event_tx, cache.as_ref()).await;
+                    // Periodic sync: refresh active folder first, then flush pending actions
                     handle_list_envelopes(imap, &event_tx, &active_folder, cache.as_ref()).await;
+                    sync_state(imap, &event_tx, cache.as_ref(), &config).await;
                     flush_drafts(&smtp_backend, &event_tx, cache.as_ref()).await;
-                } else {
-                    // Offline — attempt reconnect with backoff
+                } else if !signed_out
+                    && next_reconnect_at.map_or(true, |t| tokio::time::Instant::now() >= t)
+                {
                     attempt_reconnect(
                         &config, &account_config, &event_tx,
                         &mut imap_backend, &mut smtp_backend,
+                        &mut conn_generation, &smtp_tx,
                         cache.as_ref(), &active_folder,
                         &mut backoff_secs,
-                        false,
+                        None,
                     ).await;
+                    if imap_backend.is_some() {
+                        next_reconnect_at = None;
+                        if let Some(ref imap) = imap_backend {
+                            idle_task.set_folder(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                        }
+                    } else {
+                        next_reconnect_at = Some(
+                            tokio::time::Instant::now()
+                                + std::time::Duration::from_secs(backoff_secs),
+                        );
+                    }
                 }
             }
             cmd_res = cmd_rx.recv_async() => {
@@ -181,33 +283,96 @@ pub async fn worker_loop(
                     Err(_) => break,
                 };
                 match cmd {
-                    BackendCommand::UpdateConfig(new_config) => {
+                    BackendCommand::SwitchAccount { config: new_config, tokens } => {
+                        idle_task.stop();
+                        imap_backend = None;
+                        smtp_backend = None;
+                        if !new_config.account.email.eq_ignore_ascii_case(&config.account.email) {
+                            if let Some(c) = cache.as_ref() {
+                                let _ = c.clear_all();
+                            }
+                            active_folder = String::from("INBOX");
+                        }
                         config = new_config;
                         account_config = build_account_config(&config);
+                        signed_out = false;
                         backoff_secs = 1;
-                        idle_task.stop();
+                        next_reconnect_at = None;
                         attempt_reconnect(
                             &config, &account_config, &event_tx,
                             &mut imap_backend, &mut smtp_backend,
+                            &mut conn_generation, &smtp_tx,
                             cache.as_ref(), &active_folder,
                             &mut backoff_secs,
-                            true,
+                            Some(tokens),
                         ).await;
                         if let Some(ref imap) = imap_backend {
-                            idle_task.restart(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                            idle_task.set_folder(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                        } else {
+                            next_reconnect_at = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(backoff_secs),
+                            );
                         }
                     }
-                    BackendCommand::Reconnect => {
+                    BackendCommand::UpdateConfig(new_config) => {
+                        idle_task.stop();
+                        if !new_config.account.email.eq_ignore_ascii_case(&config.account.email) {
+                            if let Some(c) = cache.as_ref() {
+                                let _ = c.clear_all();
+                            }
+                            active_folder = String::from("INBOX");
+                        }
+                        config = new_config;
+                        account_config = build_account_config(&config);
+                        signed_out = false;
                         backoff_secs = 1;
+                        next_reconnect_at = None;
                         attempt_reconnect(
                             &config, &account_config, &event_tx,
                             &mut imap_backend, &mut smtp_backend,
+                            &mut conn_generation, &smtp_tx,
                             cache.as_ref(), &active_folder,
                             &mut backoff_secs,
-                            true,
+                            None,
                         ).await;
                         if let Some(ref imap) = imap_backend {
-                            idle_task.restart(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                            idle_task.set_folder(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                        }
+                    }
+                    BackendCommand::SignOut { email } => {
+                        idle_task.stop();
+                        conn_generation += 1;
+                        imap_backend = None;
+                        smtp_backend = None;
+                        signed_out = true;
+                        active_folder = String::from("INBOX");
+                        backoff_secs = 1;
+                        next_reconnect_at = None;
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.clear_all();
+                        }
+                        let _ = tokio::task::spawn_blocking(move || {
+                            token_store::clear_tokens(&email);
+                        })
+                        .await;
+                        let _ = event_tx.send(BackendEvent::SignedOut);
+                    }
+                    BackendCommand::Reconnect => {
+                        idle_task.stop();
+                        signed_out = false;
+                        backoff_secs = 1;
+                        next_reconnect_at = None;
+                        attempt_reconnect(
+                            &config, &account_config, &event_tx,
+                            &mut imap_backend, &mut smtp_backend,
+                            &mut conn_generation, &smtp_tx,
+                            cache.as_ref(), &active_folder,
+                            &mut backoff_secs,
+                            None,
+                        ).await;
+                        if let Some(ref imap) = imap_backend {
+                            idle_task.set_folder(imap.context.clone(), active_folder.clone(), idle_tx.clone());
                         }
                     }
                     BackendCommand::ListFolders => {
@@ -226,7 +391,7 @@ pub async fn worker_loop(
                         if folder != active_folder {
                             active_folder = folder.clone();
                             if let Some(ref imap) = imap_backend {
-                                idle_task.restart(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                                idle_task.set_folder(imap.context.clone(), active_folder.clone(), idle_tx.clone());
                             }
                         }
 
@@ -288,13 +453,100 @@ pub async fn worker_loop(
                     BackendCommand::Delete { folder, uid } => {
                         handle_delete(&event_tx, &folder, &uid, &config, cache.as_ref()).await;
                     }
+                    BackendCommand::SetRead {
+                        folder,
+                        uid,
+                        is_read,
+                    } => {
+                        handle_set_read(
+                            imap_backend.as_ref(),
+                            cache.as_ref(),
+                            &event_tx,
+                            &folder,
+                            &uid,
+                            is_read,
+                        )
+                        .await;
+                    }
+                    BackendCommand::SearchEmails {
+                        folder,
+                        query,
+                        search_server,
+                    } => {
+                        let trimmed = query.trim().to_string();
+                        if trimmed.is_empty() {
+                            let _ = event_tx.send(BackendEvent::SearchResults {
+                                query: String::new(),
+                                results: Vec::new(),
+                                from_server: true,
+                            });
+                            continue;
+                        }
+
+                        let cached = cache
+                            .as_ref()
+                            .map(|c| c.search_envelopes(&trimmed, 100))
+                            .unwrap_or_default();
+
+                        let _ = event_tx.send(BackendEvent::SearchResults {
+                            query: trimmed.clone(),
+                            results: cached.clone(),
+                            from_server: !search_server || imap_backend.is_none(),
+                        });
+
+                        if search_server {
+                            if let Some(ref imap) = imap_backend {
+                                handle_search_envelopes(
+                                    imap,
+                                    &event_tx,
+                                    &folder,
+                                    &trimmed,
+                                    cache.as_ref(),
+                                    cached,
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     BackendCommand::ForceSync => {
                         if let Some(ref imap) = imap_backend {
-                            sync_state(imap, &event_tx, cache.as_ref()).await;
-                            handle_list_envelopes(imap, &event_tx, &active_folder, cache.as_ref()).await;
-                            flush_drafts(&smtp_backend, &event_tx, cache.as_ref()).await;
+                            let ok = handle_list_envelopes(imap, &event_tx, &active_folder, cache.as_ref()).await;
+                            if ok {
+                                sync_state(imap, &event_tx, cache.as_ref(), &config).await;
+                                flush_drafts(&smtp_backend, &event_tx, cache.as_ref()).await;
+                            } else {
+                                // Connection went stale or token expired — reconnect & refresh automatically
+                                idle_task.stop();
+                                imap_backend = None;
+                                smtp_backend = None;
+                                backoff_secs = 1;
+                                next_reconnect_at = None;
+                                attempt_reconnect(
+                                    &config, &account_config, &event_tx,
+                                    &mut imap_backend, &mut smtp_backend,
+                                    &mut conn_generation, &smtp_tx,
+                                    cache.as_ref(), &active_folder,
+                                    &mut backoff_secs,
+                                    None,
+                                ).await;
+                                if let Some(ref imap) = imap_backend {
+                                    idle_task.set_folder(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                                }
+                            }
+                        } else if !signed_out {
+                            attempt_reconnect(
+                                &config, &account_config, &event_tx,
+                                &mut imap_backend, &mut smtp_backend,
+                                &mut conn_generation, &smtp_tx,
+                                cache.as_ref(), &active_folder,
+                                &mut backoff_secs,
+                                None,
+                            ).await;
+                            if let Some(ref imap) = imap_backend {
+                                idle_task.set_folder(imap.context.clone(), active_folder.clone(), idle_tx.clone());
+                            }
                         } else {
-                            let _ = event_tx.send(BackendEvent::Error("Cannot sync: offline".into()));
+                            let _ = event_tx.send(BackendEvent::Error("Cannot sync: signed out".into()));
                         }
                     }
                 }
@@ -347,40 +599,56 @@ async fn try_refresh_tokens(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt_reconnect(
     config: &Config,
     account_config: &std::sync::Arc<email::account::config::AccountConfig>,
     event_tx: &flume::Sender<BackendEvent>,
     imap_backend: &mut Option<Backend<ImapContext>>,
     smtp_backend: &mut Option<Backend<SmtpContextSync>>,
+    conn_generation: &mut u64,
+    smtp_tx: &flume::Sender<(u64, Option<Backend<SmtpContextSync>>)>,
     cache: Option<&EmailCache>,
     active_folder: &str,
     backoff_secs: &mut u64,
-    immediate: bool,
+    explicit_tokens: Option<Tokens>,
 ) {
-    if !immediate {
-        let _ = event_tx.send(BackendEvent::Status(format!(
-            "Reconnecting (backoff {}s)…",
-            backoff_secs
-        )));
-        tokio::time::sleep(std::time::Duration::from_secs(*backoff_secs)).await;
-    } else {
-        let _ = event_tx.send(BackendEvent::Status("Connecting to IMAP…".into()));
-    }
+    let _ = event_tx.send(BackendEvent::Status("Connecting to IMAP…".into()));
 
-    // Reload tokens — must use spawn_blocking for keyring/zbus
-    let config_email = config.account.email.clone();
-    let mut fresh_tokens = tokio::task::spawn_blocking(move || {
-        let email = token_store::load_stored_email().unwrap_or(config_email);
-        token_store::load_tokens(&email)
-    })
-    .await
-    .ok()
-    .flatten();
+    // Drop any previous account's connections before connecting the new one.
+    *conn_generation += 1;
+    *imap_backend = None;
+    *smtp_backend = None;
+
+    // Reload tokens — must use spawn_blocking for keyring/zbus unless already supplied.
+    let mut fresh_tokens = if explicit_tokens.is_some() {
+        explicit_tokens
+    } else {
+        let has_account = config.has_account();
+        let config_email = config.account.email.clone();
+        tokio::task::spawn_blocking(move || {
+            if has_account {
+                token_store::load_tokens(&config_email)
+            } else {
+                token_store::load_stored_email().and_then(|e| token_store::load_tokens(&e))
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    };
 
     let (imap_ctx, account_config_ref) =
         build_imap_context(config, account_config.clone(), fresh_tokens.as_ref());
-    let mut build_res = BackendBuilder::new(account_config_ref, imap_ctx).build().await;
+    let mut build_res = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        BackendBuilder::new(account_config_ref, imap_ctx).build(),
+    )
+    .await
+    {
+        Ok(res) => res.map_err(|e| e.to_string()),
+        Err(_) => Err("IMAP connection timed out".to_string()),
+    };
 
     // If IMAP connection failed and we have an OAuth refresh token, refresh and retry once.
     if build_res.is_err() {
@@ -388,34 +656,46 @@ async fn attempt_reconnect(
             fresh_tokens = Some(refreshed);
             let (imap_ctx, account_config_ref) =
                 build_imap_context(config, account_config.clone(), fresh_tokens.as_ref());
-            build_res = BackendBuilder::new(account_config_ref, imap_ctx).build().await;
+            build_res = match tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                BackendBuilder::new(account_config_ref, imap_ctx).build(),
+            )
+            .await
+            {
+                Ok(res) => res.map_err(|e| e.to_string()),
+                Err(_) => Err("IMAP connection timed out".to_string()),
+            };
         }
     }
 
     match build_res {
         Ok(b) => {
             *imap_backend = Some(b);
-            *smtp_backend = build_smtp_backend(
-                config,
-                account_config.clone(),
-                event_tx,
-                fresh_tokens.as_ref(),
-            )
-            .await;
-
             let _ = event_tx.send(BackendEvent::ConnectionReady);
             *backoff_secs = 1; // reset on success
 
-            // Auto-flush pending actions + drafts on reconnect
+            // Load folders & envelopes immediately; connect SMTP in the background.
             if let Some(imap) = imap_backend.as_ref() {
-                sync_state(imap, event_tx, cache).await;
                 handle_list_folders(imap, event_tx, cache).await;
                 handle_list_envelopes(imap, event_tx, active_folder, cache).await;
             }
-            flush_drafts(smtp_backend, event_tx, cache).await;
+
+            let generation = *conn_generation;
+            spawn_smtp_connect(
+                generation,
+                config.clone(),
+                account_config.clone(),
+                event_tx.clone(),
+                fresh_tokens,
+                smtp_tx.clone(),
+            );
+
+            if let Some(imap) = imap_backend.as_ref() {
+                sync_state(imap, event_tx, cache, config).await;
+            }
         }
         Err(e) => {
-            let _ = event_tx.send(BackendEvent::Error(format!("Reconnect failed: {e}")));
+            let _ = event_tx.send(BackendEvent::Error(format!("IMAP connect failed: {e}")));
             // Exponential backoff, capped at MAX_BACKOFF
             *backoff_secs = (*backoff_secs * 2).min(MAX_BACKOFF);
         }
@@ -509,16 +789,19 @@ async fn handle_list_folders<T: BackendContext>(
 ) where
     Backend<T>: ListFolders,
 {
-    match ListFolders::list_folders(imap).await {
-        Ok(folders) => {
+    match tokio::time::timeout(OP_TIMEOUT, ListFolders::list_folders(imap)).await {
+        Ok(Ok(folders)) => {
             let names: Vec<String> = folders.iter().map(|f| f.name.clone()).collect();
             if let Some(c) = cache {
                 let _ = c.save_folders(&names);
             }
             let _ = tx.send(BackendEvent::FoldersLoaded(names));
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let _ = tx.send(BackendEvent::Error(format!("List folders failed: {e}")));
+        }
+        Err(_) => {
+            let _ = tx.send(BackendEvent::Error("List folders timed out".into()));
         }
     }
 }
@@ -528,7 +811,8 @@ async fn handle_list_envelopes<T: BackendContext>(
     tx: &flume::Sender<BackendEvent>,
     folder: &str,
     cache: Option<&EmailCache>,
-) where
+) -> bool
+where
     Backend<T>: ListEnvelopes,
 {
     let opts = ListEnvelopesOptions {
@@ -536,8 +820,8 @@ async fn handle_list_envelopes<T: BackendContext>(
         page_size: ENVELOPE_PAGE_SIZE,
         ..Default::default()
     };
-    match ListEnvelopes::list_envelopes(imap, folder, opts).await {
-        Ok(envelopes) => {
+    match tokio::time::timeout(OP_TIMEOUT, ListEnvelopes::list_envelopes(imap, folder, opts)).await {
+        Ok(Ok(envelopes)) => {
             let summaries = map_envelopes(&envelopes);
             if let Some(c) = cache {
                 let _ = c.upsert_envelopes(folder, &summaries);
@@ -546,8 +830,9 @@ async fn handle_list_envelopes<T: BackendContext>(
                 folder: folder.to_string(),
                 envelopes: summaries,
             });
+            true
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let msg = e.to_string();
             // Empty mailbox / out-of-bounds page 0 means 0 messages
             if msg.contains("out of bounds") {
@@ -555,9 +840,15 @@ async fn handle_list_envelopes<T: BackendContext>(
                     folder: folder.to_string(),
                     envelopes: Vec::new(),
                 });
+                true
             } else {
                 let _ = tx.send(BackendEvent::Error(msg));
+                false
             }
+        }
+        Err(_) => {
+            let _ = tx.send(BackendEvent::Error("Sync timed out".into()));
+            false
         }
     }
 }
@@ -576,8 +867,8 @@ async fn handle_list_envelopes_page<T: BackendContext>(
         page_size: ENVELOPE_PAGE_SIZE,
         ..Default::default()
     };
-    match ListEnvelopes::list_envelopes(imap, folder, opts).await {
-        Ok(envelopes) => {
+    match tokio::time::timeout(OP_TIMEOUT, ListEnvelopes::list_envelopes(imap, folder, opts)).await {
+        Ok(Ok(envelopes)) => {
             let summaries = map_envelopes(&envelopes);
             let has_more = summaries.len() >= ENVELOPE_PAGE_SIZE;
             if let Some(c) = cache {
@@ -590,7 +881,7 @@ async fn handle_list_envelopes_page<T: BackendContext>(
                 has_more,
             });
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let msg = e.to_string();
             if msg.contains("out of bounds") {
                 // Reached the end of the mailbox cleanly
@@ -603,6 +894,115 @@ async fn handle_list_envelopes_page<T: BackendContext>(
             } else {
                 let _ = tx.send(BackendEvent::Error(msg));
             }
+        }
+        Err(_) => {
+            let _ = tx.send(BackendEvent::Error("Load older messages timed out".into()));
+        }
+    }
+}
+
+pub fn build_imap_search_query(query: &str) -> Option<SearchEmailsQuery> {
+    let mut filter: Option<SearchEmailsFilterQuery> = None;
+    for term in query
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .take(6)
+    {
+        let term_filter = SearchEmailsFilterQuery::Or(
+            Box::new(SearchEmailsFilterQuery::Subject(term.to_string())),
+            Box::new(SearchEmailsFilterQuery::Or(
+                Box::new(SearchEmailsFilterQuery::From(term.to_string())),
+                Box::new(SearchEmailsFilterQuery::Or(
+                    Box::new(SearchEmailsFilterQuery::To(term.to_string())),
+                    Box::new(SearchEmailsFilterQuery::Body(term.to_string())),
+                )),
+            )),
+        );
+        filter = Some(match filter {
+            Some(prev) => SearchEmailsFilterQuery::And(Box::new(prev), Box::new(term_filter)),
+            None => term_filter,
+        });
+    }
+    filter.map(|f| SearchEmailsQuery {
+        filter: Some(f),
+        sort: None,
+    })
+}
+
+async fn handle_search_envelopes<T: BackendContext>(
+    imap: &Backend<T>,
+    tx: &flume::Sender<BackendEvent>,
+    folder: &str,
+    query: &str,
+    cache: Option<&EmailCache>,
+    cached: Vec<(String, EnvelopeSummary)>,
+) where
+    Backend<T>: ListEnvelopes,
+{
+    let Some(search_query) = build_imap_search_query(query) else {
+        let _ = tx.send(BackendEvent::SearchResults {
+            query: query.to_string(),
+            results: cached,
+            from_server: true,
+        });
+        return;
+    };
+
+    let opts = ListEnvelopesOptions {
+        page: 0,
+        page_size: ENVELOPE_PAGE_SIZE,
+        query: Some(search_query),
+    };
+
+    match tokio::time::timeout(OP_TIMEOUT, ListEnvelopes::list_envelopes(imap, folder, opts)).await {
+        Ok(Ok(envelopes)) => {
+            let summaries = map_envelopes(&envelopes);
+            if let Some(c) = cache {
+                let _ = c.upsert_envelopes(folder, &summaries);
+            }
+
+            let mut merged: Vec<(String, EnvelopeSummary)> =
+                Vec::with_capacity(summaries.len() + cached.len());
+            let mut seen = std::collections::HashSet::with_capacity(summaries.len() + cached.len());
+
+            for env in summaries {
+                if seen.insert((folder.to_string(), env.id.clone())) {
+                    merged.push((folder.to_string(), env));
+                }
+            }
+            for (f, env) in cached {
+                if seen.insert((f.clone(), env.id.clone())) {
+                    merged.push((f, env));
+                }
+            }
+
+            merged.sort_by(|a, b| b.1.raw_date.cmp(&a.1.raw_date));
+
+            let _ = tx.send(BackendEvent::SearchResults {
+                query: query.to_string(),
+                results: merged,
+                from_server: true,
+            });
+        }
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            if !msg.contains("out of bounds") {
+                let _ = tx.send(BackendEvent::Error(format!("Search failed: {msg}")));
+            }
+            let _ = tx.send(BackendEvent::SearchResults {
+                query: query.to_string(),
+                results: cached,
+                from_server: true,
+            });
+        }
+        Err(_) => {
+            let _ = tx.send(BackendEvent::Error("Search timed out".into()));
+            let _ = tx.send(BackendEvent::SearchResults {
+                query: query.to_string(),
+                results: cached,
+                from_server: true,
+            });
         }
     }
 }
@@ -636,8 +1036,8 @@ async fn handle_get_message<T: BackendContext>(
 {
     let single_id = SingleId::from(uid.to_string());
     let id = email::envelope::Id::from(&single_id);
-    match GetMessages::get_messages(imap, folder, &id).await {
-        Ok(messages) => {
+    match tokio::time::timeout(OP_TIMEOUT, GetMessages::get_messages(imap, folder, &id)).await {
+        Ok(Ok(messages)) => {
             let body = messages
                 .first()
                 .and_then(|msg| msg.parsed().ok().map(extract_rich_body))
@@ -653,13 +1053,16 @@ async fn handle_get_message<T: BackendContext>(
                 body,
             });
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let _ = tx.send(BackendEvent::Error(e.to_string()));
+        }
+        Err(_) => {
+            let _ = tx.send(BackendEvent::Error("Loading message timed out".into()));
         }
     }
 }
 
-fn extract_rich_body(parsed: &mail_parser::Message<'_>) -> String {
+pub fn extract_rich_body(parsed: &mail_parser::Message<'_>) -> String {
     use base64::Engine as _;
     use mail_parser::MimeHeaders as _;
 
@@ -718,6 +1121,78 @@ fn extract_rich_body(parsed: &mail_parser::Message<'_>) -> String {
     }
 }
 
+async fn handle_set_read(
+    imap: Option<&Backend<ImapContext>>,
+    cache: Option<&EmailCache>,
+    tx: &flume::Sender<BackendEvent>,
+    folder: &str,
+    uid: &str,
+    is_read: bool,
+) {
+    if let Some(c) = cache {
+        let _ = c.set_envelope_read(folder, uid, is_read);
+    }
+    let Some(imap) = imap else {
+        return;
+    };
+    let env_id = email::envelope::Id::from(&SingleId::from(uid));
+    let flags = Flags::from_iter(vec![Flag::Seen]);
+    let res = if is_read {
+        tokio::time::timeout(OP_TIMEOUT, AddFlags::add_flags(imap, folder, &env_id, &flags)).await
+    } else {
+        tokio::time::timeout(
+            OP_TIMEOUT,
+            RemoveFlags::remove_flags(imap, folder, &env_id, &flags),
+        )
+        .await
+    };
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = tx.send(BackendEvent::Error(format!("Update read flag failed: {e}")));
+        }
+        Err(_) => {
+            let _ = tx.send(BackendEvent::Error("Update read flag timed out".into()));
+        }
+    }
+}
+
+/// Resolve a logical special folder (`"archive"` or `"trash"`) against explicit aliases and known IMAP folders.
+pub fn resolve_special_folder(
+    logical: &str,
+    aliases: &std::collections::HashMap<String, String>,
+    folders: &[String],
+) -> String {
+    if let Some(alias) = aliases.get(logical) {
+        if let Some(real) = folders.iter().find(|f| f.eq_ignore_ascii_case(alias)) {
+            return real.clone();
+        }
+        return alias.clone();
+    }
+
+    let candidates: &[&str] = match logical {
+        "archive" => &["Archive", "[Gmail]/All Mail", "[Google Mail]/All Mail", "All Mail"],
+        "trash" => &[
+            "Trash",
+            "[Gmail]/Trash",
+            "[Gmail]/Bin",
+            "[Google Mail]/Trash",
+            "[Google Mail]/Bin",
+            "Deleted Items",
+            "Bin",
+        ],
+        _ => &[],
+    };
+
+    for candidate in candidates {
+        if let Some(real) = folders.iter().find(|f| f.eq_ignore_ascii_case(candidate)) {
+            return real.clone();
+        }
+    }
+
+    candidates.first().copied().unwrap_or(logical).to_string()
+}
+
 async fn handle_archive(
     tx: &flume::Sender<BackendEvent>,
     folder: &str,
@@ -725,14 +1200,10 @@ async fn handle_archive(
     config: &Config,
     cache: Option<&EmailCache>,
 ) {
-    let mut archive_folder = config.account.folder_aliases.get("archive")
-        .cloned()
-        .unwrap_or_else(|| "Archive".to_string());
-
     if let Some(c) = cache {
-        if let Some(real_folder) = c.load_folders().into_iter().find(|f| f.eq_ignore_ascii_case(&archive_folder)) {
-            archive_folder = real_folder;
-        }
+        let folders = c.load_folders();
+        let archive_folder =
+            resolve_special_folder("archive", &config.account.folder_aliases, &folders);
 
         let _ = c.delete_message(folder, uid);
         let action = super::types::PendingAction::Move {
@@ -748,7 +1219,10 @@ async fn handle_archive(
                 folder: folder.to_string(),
                 envelopes: cached,
             });
-            let _ = tx.send(BackendEvent::Status(format!("Archived to {} (pending sync)", archive_folder)));
+            let _ = tx.send(BackendEvent::Status(format!(
+                "Archived to {} (pending sync)",
+                archive_folder
+            )));
         }
     } else {
         let _ = tx.send(BackendEvent::Error("Cannot archive: offline and no SQLite cache".into()));
@@ -762,14 +1236,10 @@ async fn handle_delete(
     config: &Config,
     cache: Option<&EmailCache>,
 ) {
-    let mut trash_folder = config.account.folder_aliases.get("trash")
-        .cloned()
-        .unwrap_or_else(|| "Trash".to_string());
-
     if let Some(c) = cache {
-        if let Some(real_folder) = c.load_folders().into_iter().find(|f| f.eq_ignore_ascii_case(&trash_folder)) {
-            trash_folder = real_folder;
-        }
+        let folders = c.load_folders();
+        let trash_folder =
+            resolve_special_folder("trash", &config.account.folder_aliases, &folders);
 
         let _ = c.delete_message(folder, uid);
         let action = if folder == trash_folder {
@@ -805,6 +1275,7 @@ async fn sync_state<T: BackendContext>(
     imap: &Backend<T>,
     tx: &flume::Sender<BackendEvent>,
     cache: Option<&EmailCache>,
+    config: &Config,
 ) where
     Backend<T>: AddFlags + DeleteMessages + MoveMessages + ListFolders,
 {
@@ -813,23 +1284,48 @@ async fn sync_state<T: BackendContext>(
         if actions.is_empty() { return; }
 
         let _ = tx.send(BackendEvent::Status(format!("Syncing {} pending action(s)…", actions.len())));
+        let cached_folders = c.load_folders();
 
         let mut any_errors = false;
         for (id, action) in actions {
             match action {
                 super::types::PendingAction::Move { ref uid, ref folder, ref target_folder } => {
-                    let mut actual_target = target_folder.clone();
-                    if let Some(real_folder) = c.load_folders().into_iter().find(|f| f.eq_ignore_ascii_case(&actual_target)) {
-                        actual_target = real_folder;
-                    }
+                    let actual_target = if let Some(real_folder) =
+                        cached_folders.iter().find(|f| f.eq_ignore_ascii_case(target_folder))
+                    {
+                        real_folder.clone()
+                    } else if target_folder.eq_ignore_ascii_case("Archive") {
+                        resolve_special_folder(
+                            "archive",
+                            &config.account.folder_aliases,
+                            &cached_folders,
+                        )
+                    } else if target_folder.eq_ignore_ascii_case("Trash") {
+                        resolve_special_folder(
+                            "trash",
+                            &config.account.folder_aliases,
+                            &cached_folders,
+                        )
+                    } else {
+                        target_folder.clone()
+                    };
 
                     let env_id = email::envelope::Id::from(&SingleId::from(uid.as_str()));
-                    match MoveMessages::move_messages(imap, folder, &actual_target, &env_id).await {
-                        Ok(()) => {
+                    match tokio::time::timeout(
+                        OP_TIMEOUT,
+                        MoveMessages::move_messages(imap, folder, &actual_target, &env_id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
                             let _ = c.delete_pending_action(id);
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             let _ = tx.send(BackendEvent::Error(format!("Sync failed (Move to {actual_target}): {e}")));
+                            any_errors = true;
+                        }
+                        Err(_) => {
+                            let _ = tx.send(BackendEvent::Error(format!("Sync timed out (Move to {actual_target})")));
                             any_errors = true;
                         }
                     }
@@ -837,8 +1333,16 @@ async fn sync_state<T: BackendContext>(
                 super::types::PendingAction::Delete { ref uid, ref folder } => {
                     let env_id = email::envelope::Id::from(&SingleId::from(uid.as_str()));
                     let flags = Flags::from_iter(vec![Flag::Deleted]);
-                    if AddFlags::add_flags(imap, folder, &env_id, &flags).await.is_ok() {
-                        if DeleteMessages::delete_messages(imap, folder, &env_id).await.is_ok() {
+                    let flagged = matches!(
+                        tokio::time::timeout(OP_TIMEOUT, AddFlags::add_flags(imap, folder, &env_id, &flags)).await,
+                        Ok(Ok(()))
+                    );
+                    if flagged {
+                        let deleted = matches!(
+                            tokio::time::timeout(OP_TIMEOUT, DeleteMessages::delete_messages(imap, folder, &env_id)).await,
+                            Ok(Ok(()))
+                        );
+                        if deleted {
                             let _ = c.delete_pending_action(id);
                         } else {
                             any_errors = true;

@@ -33,6 +33,11 @@ pub enum PendingAction {
 /// Commands the UI sends to the backend worker thread.
 pub enum BackendCommand {
     UpdateConfig(crate::config::Config),
+    SwitchAccount {
+        config: crate::config::Config,
+        tokens: crate::auth::token_store::Tokens,
+    },
+    SignOut { email: String },
     Reconnect,
     ListFolders,
     ListEnvelopes { folder: String },
@@ -46,6 +51,16 @@ pub enum BackendCommand {
     },
     Archive { folder: String, uid: String },
     Delete { folder: String, uid: String },
+    SetRead {
+        folder: String,
+        uid: String,
+        is_read: bool,
+    },
+    SearchEmails {
+        folder: String,
+        query: String,
+        search_server: bool,
+    },
     ForceSync,
 }
 
@@ -53,6 +68,7 @@ pub enum BackendCommand {
 #[derive(Clone, Debug)]
 pub enum BackendEvent {
     ConnectionReady,
+    SignedOut,
     FoldersLoaded(Vec<String>),
     EnvelopesLoaded { folder: String, envelopes: Vec<EnvelopeSummary> },
     EnvelopesPageLoaded {
@@ -62,6 +78,11 @@ pub enum BackendEvent {
         has_more: bool,
     },
     MessageLoaded { folder: String, uid: String, body: String },
+    SearchResults {
+        query: String,
+        results: Vec<(String, EnvelopeSummary)>,
+        from_server: bool,
+    },
     EmailSent,
     DraftQueued,
     /// Non-error status/progress update (e.g. "Connecting…").

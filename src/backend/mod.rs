@@ -1,5 +1,5 @@
 pub mod cache;
-mod connection;
+pub mod connection;
 pub mod types;
 pub mod worker;
 
@@ -25,11 +25,13 @@ impl BackendService {
             // BEFORE creating the tokio runtime — avoids the zbus
             // "cannot start a runtime from within a runtime" panic.
             //
-            // Use the stored OAuth email if available (from a previous sign-in),
-            // otherwise fall back to the config email.
-            let real_email = token_store::load_stored_email()
-                .unwrap_or_else(|| config.account.email.clone());
-            let initial_tokens = token_store::load_tokens(&real_email);
+            // Prefer the configured account email when set; fall back to the
+            // stored OAuth email only when the config has no account yet.
+            let initial_tokens = if config.has_account() {
+                token_store::load_tokens(&config.account.email)
+            } else {
+                token_store::load_stored_email().and_then(|e| token_store::load_tokens(&e))
+            };
 
             // Open the local SQLite cache
             let email_cache = cache::EmailCache::open().ok();

@@ -54,13 +54,29 @@ pub fn save_tokens(email: &str, tokens: &Tokens) -> Result<(), String> {
         normalized.email = Some(email.to_string());
     }
 
-    let keyring_ok = save_to_keyring(email, &normalized).is_ok();
     let fallback_res = save_fallback(&normalized);
+    let keyring_res = save_to_keyring(email, &normalized);
+    if keyring_res.is_err() {
+        // Clean up any partial/stale keyring entries so they cannot shadow `oauth_tokens.json`.
+        clear_keyring_entries(email);
+    }
 
-    if keyring_ok || fallback_res.is_ok() {
+    if keyring_res.is_ok() || fallback_res.is_ok() {
         Ok(())
     } else {
         Err(fallback_res.unwrap_err())
+    }
+}
+
+fn clear_keyring_entries(email: &str) {
+    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-access"), email) {
+        let _ = entry.delete_credential();
+    }
+    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-refresh"), email) {
+        let _ = entry.delete_credential();
+    }
+    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-email"), "default") {
+        let _ = entry.delete_credential();
     }
 }
 
@@ -102,13 +118,26 @@ pub fn load_stored_email() -> Option<String> {
 
 /// Load tokens from the OS keyring (or fallback store) for the given email.
 pub fn load_tokens(email: &str) -> Option<Tokens> {
+    if email.trim().is_empty() {
+        return None;
+    }
+
     if let Ok(access_entry) = keyring::Entry::new(&format!("{SERVICE}-access"), email) {
         if let Ok(access_token) = access_entry.get_password() {
             if !access_token.trim().is_empty() {
                 let refresh_token = keyring::Entry::new(&format!("{SERVICE}-refresh"), email)
                     .ok()
                     .and_then(|e| e.get_password().ok())
-                    .or_else(|| load_fallback().and_then(|t| t.refresh_token));
+                    .or_else(|| {
+                        load_fallback()
+                            .filter(|t| {
+                                t.email
+                                    .as_deref()
+                                    .map(|e| e.eq_ignore_ascii_case(email))
+                                    .unwrap_or(false)
+                            })
+                            .and_then(|t| t.refresh_token)
+                    });
 
                 return Some(Tokens {
                     access_token,
@@ -129,14 +158,6 @@ pub fn load_tokens(email: &str) -> Option<Tokens> {
 
 /// Delete tokens from both the OS keyring and the local fallback file.
 pub fn clear_tokens(email: &str) {
-    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-access"), email) {
-        let _ = entry.delete_credential();
-    }
-    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-refresh"), email) {
-        let _ = entry.delete_credential();
-    }
-    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-email"), "default") {
-        let _ = entry.delete_credential();
-    }
+    clear_keyring_entries(email);
     clear_fallback();
 }
