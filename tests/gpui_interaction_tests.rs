@@ -38,6 +38,7 @@ fn test_config() -> Config {
             credentials_file: None,
             redirect_uri: None,
         }),
+        preferences: Default::default(),
     }
 }
 
@@ -54,6 +55,7 @@ fn sample_envelopes() -> Vec<EnvelopeSummary> {
             raw_date: "2026-12-03T12:00:00Z".into(),
             message_id: "<10@spotify.com>".into(),
             is_read: false,
+            ..Default::default()
         },
         EnvelopeSummary {
             id: "11".into(),
@@ -66,6 +68,7 @@ fn sample_envelopes() -> Vec<EnvelopeSummary> {
             raw_date: "2026-12-02T12:00:00Z".into(),
             message_id: "<11@reddit.com>".into(),
             is_read: true,
+            ..Default::default()
         },
         EnvelopeSummary {
             id: "12".into(),
@@ -78,6 +81,7 @@ fn sample_envelopes() -> Vec<EnvelopeSummary> {
             raw_date: "2026-12-01T12:00:00Z".into(),
             message_id: "<12@github.com>".into(),
             is_read: true,
+            ..Default::default()
         },
     ]
 }
@@ -290,6 +294,7 @@ fn test_ctrl_k_down_arrow_search_all_mail_and_search_bar_ctrl_a_edge_cases(
                         raw_date: "2026-11-01T12:00:00Z".into(),
                         message_id: "<99@spotify.com>".into(),
                         is_read: true,
+                        ..Default::default()
                     },
                 )],
                 from_server: true,
@@ -531,5 +536,242 @@ fn test_title_bar_drag_and_window_controls_do_not_swallow_mouse_down(cx: &mut Te
     click_selector(vcx, "title-search-box");
     ws.read_with(vcx, |w, _| {
         assert_eq!(w.active_input, ActiveInput::Search);
+    });
+}
+
+#[gpui::test]
+fn test_gmail_parity_chords_shortcuts_category_tabs_bulk_select_and_compose_guardrails(
+    cx: &mut TestAppContext,
+) {
+    let (ws, _cmd_rx, vcx, win) = setup_real_mailbox_window(cx);
+    vcx.run_until_parked();
+
+    // 1. `g` + `s` navigates to Starred; `g` + `i` navigates back to INBOX
+    vcx.simulate_keystrokes("g s");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.active_route, ActiveRoute::Starred);
+    });
+    vcx.simulate_keystrokes("g i");
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.active_route, ActiveRoute::Mail);
+        assert_eq!(w.selected_folder, "INBOX");
+    });
+
+    // 2. `?` opens Keyboard Shortcuts cheat-sheet, Escape closes it
+    vcx.dispatch_keystroke(win, Keystroke::parse("shift-/").unwrap());
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| assert!(w.shortcuts_modal_open));
+    vcx.simulate_keystrokes("escape");
+    ws.read_with(vcx, |w, _| assert!(!w.shortcuts_modal_open));
+
+    // 3. `x` selects row, `s` rotates Superstar, `+` marks Important, `m` mutes
+    vcx.simulate_keystrokes("x");
+    ws.read_with(vcx, |w, _| assert_eq!(w.selected_uids.len(), 1));
+    vcx.simulate_keystrokes("s");
+    ws.read_with(vcx, |w, _| {
+        let env = w.selected_envelope().unwrap();
+        assert!(env.star_type.is_some());
+    });
+    vcx.dispatch_keystroke(win, Keystroke::parse("=").unwrap());
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| {
+        assert!(w.selected_envelope().unwrap().is_important);
+    });
+    vcx.simulate_keystrokes("m");
+    ws.read_with(vcx, |w, _| {
+        assert!(w.selected_envelope().unwrap().is_muted);
+    });
+
+    // 4. Category tabs filter Inbox rows AND never trigger eager LoadMoreEnvelopes when empty
+    while _cmd_rx.try_recv().is_ok() {}
+    ws.update(vcx, |w, cx| {
+        w.has_more_pages = true;
+        w.set_category_tab(zem::backend::types::InboxCategory::Social, cx);
+    });
+    vcx.run_until_parked();
+    let mut fired_load_more = false;
+    while let Ok(cmd) = _cmd_rx.try_recv() {
+        if matches!(cmd, zem::backend::BackendCommand::LoadMoreEnvelopes { .. }) {
+            fired_load_more = true;
+        }
+    }
+    assert!(
+        !fired_load_more,
+        "Empty category tab with has_more_pages=true must NOT eagerly trigger LoadMoreEnvelopes"
+    );
+    ws.update(vcx, |w, cx| {
+        w.set_category_tab(zem::backend::types::InboxCategory::Updates, cx);
+    });
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(
+            w.active_category_tab,
+            zem::backend::types::InboxCategory::Updates
+        );
+    });
+    ws.update(vcx, |w, cx| {
+        w.has_more_pages = false;
+        w.set_category_tab(zem::backend::types::InboxCategory::Primary, cx);
+    });
+
+    // 5. Show Original modal opens & closes with Escape
+    ws.update(vcx, |w, cx| {
+        w.is_demo_mode = true;
+        w.open_show_original(cx);
+    });
+    ws.read_with(vcx, |w, _| assert!(w.show_original_open));
+    vcx.simulate_keystrokes("escape");
+    ws.read_with(vcx, |w, _| assert!(!w.show_original_open));
+
+    // 6. Compose guardrails, Templates, and Schedule Send
+    ws.update(vcx, |w, cx| w.open_compose(cx));
+    vcx.run_until_parked();
+    ws.update(vcx, |w, cx| {
+        w.compose.to = "alice@example.com".into();
+        w.compose.subject = "Contract".into();
+        w.compose.body = "Please see attached PDF.".into();
+        w.save_compose_as_template(cx);
+    });
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.templates.len(), 1);
+        assert!(zem::ui::rich_body::detect_forgotten_attachment(
+            &w.compose.body,
+            0
+        ));
+    });
+    ws.update(vcx, |w, cx| {
+        w.schedule_compose_send(3600, cx);
+    });
+    ws.read_with(vcx, |w, _| {
+        assert!(!w.compose.open);
+        assert_eq!(w.scheduled_sends.len(), 1);
+    });
+
+    // 7. Scheduled & Snoozed routes render and support Cancel-to-Draft & Unsnooze
+    ws.update(vcx, |w, cx| {
+        w.set_route(ActiveRoute::Scheduled, cx);
+    });
+    vcx.run_until_parked();
+    let sched_id = ws.read_with(vcx, |w, _| w.scheduled_sends[0].id);
+    ws.update(vcx, |w, cx| {
+        w.cancel_scheduled_send(sched_id, cx);
+    });
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| {
+        assert!(w.scheduled_sends.is_empty());
+        assert!(w.compose.open);
+        assert_eq!(w.compose.to, "alice@example.com");
+    });
+    ws.update(vcx, |w, cx| w.close_compose(cx));
+
+    ws.update(vcx, |w, cx| {
+        w.snooze_selected(24, cx);
+        w.set_route(ActiveRoute::Snoozed, cx);
+    });
+    vcx.run_until_parked();
+    let snoozed_pair = ws.read_with(vcx, |w, _| {
+        assert_eq!(w.snoozed.len(), 1);
+        (w.snoozed[0].folder.clone(), w.snoozed[0].uid.clone())
+    });
+    ws.update(vcx, |w, cx| {
+        w.unsnooze_email(&snoozed_pair.0, &snoozed_pair.1, cx);
+    });
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| {
+        assert!(w.snoozed.is_empty());
+    });
+
+    // 8. Signature auto-append, Compose attachments, Draft save/load & SendRichEmail
+    ws.update(vcx, |w, cx| {
+        w.set_route(ActiveRoute::Mail, cx);
+        w.set_signature("Best,\nLuke".into(), cx);
+        w.open_compose(cx);
+    });
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| {
+        assert!(w.compose.body.contains("Best,\nLuke"));
+    });
+    ws.update(vcx, |w, cx| {
+        w.compose.to = "bob@example.com".into();
+        w.compose.subject = "With Attachment".into();
+        w.compose.body = "Please see attached report.".into();
+        w.add_compose_attachment(std::path::PathBuf::from("report.pdf"), cx);
+    });
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.compose.attachments.len(), 1);
+        assert!(!zem::ui::rich_body::detect_forgotten_attachment(
+            &w.compose.body,
+            w.compose.attachments.len()
+        ));
+    });
+    ws.update(vcx, |w, cx| w.save_compose_draft(cx));
+    vcx.run_until_parked();
+    let draft_id = ws.read_with(vcx, |w, _| {
+        assert!(!w.compose.open);
+        assert_eq!(w.compose_drafts.len(), 1);
+        w.compose_drafts[0].id
+    });
+    ws.update(vcx, |w, cx| w.load_compose_draft(draft_id, cx));
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| {
+        assert!(w.compose.open);
+        assert_eq!(w.compose.attachments.len(), 1);
+    });
+    while _cmd_rx.try_recv().is_ok() {}
+    ws.update(vcx, |w, cx| {
+        w.set_undo_send_secs(0, cx);
+        w.send_compose(cx);
+    });
+    vcx.run_until_parked();
+    let mut saw_rich_with_att = false;
+    while let Ok(cmd) = _cmd_rx.try_recv() {
+        if let zem::backend::BackendCommand::SendRichEmail {
+            html_body,
+            attachments,
+            ..
+        } = cmd
+        {
+            if html_body.is_some() && attachments == vec!["report.pdf".to_string()] {
+                saw_rich_with_att = true;
+            }
+        }
+    }
+    assert!(saw_rich_with_att, "Expected SendRichEmail with html_body and attachment");
+
+    // 9. EmailList densities & Move-to-Folder
+    for density in zem::backend::types::DisplayDensity::ALL {
+        ws.update(vcx, |w, cx| w.set_display_density(density, cx));
+        vcx.run_until_parked();
+    }
+    ws.update(vcx, |w, cx| {
+        w.move_selected_email("Archive", cx);
+    });
+    vcx.run_until_parked();
+
+    // 10. SettingsView route, labels/templates/filters management, and IMAP/SMTP config
+    ws.update(vcx, |w, cx| {
+        w.create_user_label("Work", cx);
+        w.set_route(ActiveRoute::Settings, cx);
+    });
+    vcx.run_until_parked();
+    let label_id = ws.read_with(vcx, |w, _| w.user_labels[0].id.clone());
+    ws.update(vcx, |w, cx| {
+        w.delete_user_label(&label_id, cx);
+        w.configure_imap_smtp_account(
+            "Alice".into(),
+            "alice@fastmail.com".into(),
+            "imap.fastmail.com".into(),
+            993,
+            "smtp.fastmail.com".into(),
+            465,
+            String::new(),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    ws.read_with(vcx, |w, _| {
+        assert_eq!(w.config.account.email, "alice@fastmail.com");
+        assert_eq!(w.config.imap.host, "imap.fastmail.com");
+        assert_eq!(w.config.smtp.as_ref().unwrap().host, "smtp.fastmail.com");
     });
 }

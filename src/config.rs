@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::auth::provider::OAuthProvider;
+use crate::backend::types::{DisplayDensity, InboxLayout, ReadingPaneMode, VacationSettings};
 
 /// Top-level configuration for Zem.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -10,6 +11,107 @@ pub struct Config {
     pub imap: ImapSection,
     pub smtp: Option<SmtpSection>,
     pub oauth: Option<OAuthSection>,
+    #[serde(default)]
+    pub preferences: PreferencesSection,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_undo_send_secs() -> u64 {
+    5
+}
+
+/// Persisted user preferences (inbox layout, density, reading pane, signature, vacation, privacy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreferencesSection {
+    #[serde(default)]
+    pub inbox_layout: InboxLayout,
+    #[serde(default)]
+    pub display_density: DisplayDensity,
+    #[serde(default)]
+    pub reading_pane_mode: ReadingPaneMode,
+    #[serde(default = "default_true")]
+    pub conversation_view: bool,
+    #[serde(default)]
+    pub block_external_images: bool,
+    #[serde(default = "default_undo_send_secs")]
+    pub undo_send_secs: u64,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub vacation: VacationSettings,
+}
+
+impl Default for PreferencesSection {
+    fn default() -> Self {
+        Self {
+            inbox_layout: InboxLayout::Default,
+            display_density: DisplayDensity::Default,
+            reading_pane_mode: ReadingPaneMode::Right,
+            conversation_view: true,
+            block_external_images: false,
+            undo_send_secs: 5,
+            signature: String::new(),
+            vacation: VacationSettings::default(),
+        }
+    }
+}
+
+/// Well-known IMAP/SMTP provider presets for quick multi-user setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailProviderPreset {
+    Gmail,
+    Outlook,
+    ICloud,
+    Fastmail,
+    ProtonBridge,
+    Custom,
+}
+
+impl MailProviderPreset {
+    pub const ALL: [Self; 6] = [
+        Self::Gmail,
+        Self::Outlook,
+        Self::ICloud,
+        Self::Fastmail,
+        Self::ProtonBridge,
+        Self::Custom,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gmail => "Gmail",
+            Self::Outlook => "Outlook",
+            Self::ICloud => "iCloud",
+            Self::Fastmail => "Fastmail",
+            Self::ProtonBridge => "Proton Bridge",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub const fn imap_defaults(self) -> (&'static str, u16, EncryptionMode) {
+        match self {
+            Self::Gmail => ("imap.gmail.com", 993, EncryptionMode::Tls),
+            Self::Outlook => ("outlook.office365.com", 993, EncryptionMode::Tls),
+            Self::ICloud => ("imap.mail.me.com", 993, EncryptionMode::Tls),
+            Self::Fastmail => ("imap.fastmail.com", 993, EncryptionMode::Tls),
+            Self::ProtonBridge => ("127.0.0.1", 1143, EncryptionMode::Starttls),
+            Self::Custom => ("", 993, EncryptionMode::Tls),
+        }
+    }
+
+    pub const fn smtp_defaults(self) -> (&'static str, u16, EncryptionMode) {
+        match self {
+            Self::Gmail => ("smtp.gmail.com", 587, EncryptionMode::Starttls),
+            Self::Outlook => ("smtp.office365.com", 587, EncryptionMode::Starttls),
+            Self::ICloud => ("smtp.mail.me.com", 587, EncryptionMode::Starttls),
+            Self::Fastmail => ("smtp.fastmail.com", 465, EncryptionMode::Tls),
+            Self::ProtonBridge => ("127.0.0.1", 1025, EncryptionMode::Starttls),
+            Self::Custom => ("", 587, EncryptionMode::Starttls),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +363,45 @@ impl Config {
     pub fn update_account_email(&mut self, email: &str) {
         self.apply_account_email(email);
         let _ = self.save();
+    }
+
+    /// Apply a mail provider preset + account identity in memory.
+    pub fn apply_provider_preset(
+        &mut self,
+        preset: MailProviderPreset,
+        name: &str,
+        email: &str,
+    ) {
+        let trimmed_email = email.trim();
+        let trimmed_name = name.trim();
+        if !trimmed_name.is_empty() {
+            self.account.name = trimmed_name.to_string();
+        }
+        if !trimmed_email.is_empty() {
+            self.account.email = trimmed_email.to_string();
+            self.imap.login = trimmed_email.to_string();
+        }
+        let (imap_host, imap_port, imap_enc) = preset.imap_defaults();
+        if !imap_host.is_empty() {
+            self.imap.host = imap_host.to_string();
+            self.imap.port = imap_port;
+            self.imap.encryption = imap_enc;
+        }
+        let (smtp_host, smtp_port, smtp_enc) = preset.smtp_defaults();
+        let login = if !trimmed_email.is_empty() {
+            trimmed_email.to_string()
+        } else {
+            self.account.email.clone()
+        };
+        if !smtp_host.is_empty() {
+            self.smtp = Some(SmtpSection {
+                host: smtp_host.to_string(),
+                port: smtp_port,
+                encryption: smtp_enc,
+                login,
+                password_command: self.smtp.as_ref().and_then(|s| s.password_command.clone()),
+            });
+        }
     }
 
     /// Clear account identity fields in memory while preserving OAuth client and server settings.

@@ -32,9 +32,9 @@ pub fn build_account_config(config: &Config) -> Arc<LibAccountConfig> {
     Arc::new(lib_account)
 }
 
-/// Determine the IMAP auth config — OAuth if tokens provided, otherwise password_command.
+/// Determine the IMAP auth config — OAuth if tokens provided, otherwise keyring password or password_command.
 /// Takes pre-loaded tokens to avoid calling keyring inside an async runtime.
-fn build_imap_auth(config: &Config, tokens: Option<&Tokens>) -> ImapAuthConfig {
+fn build_imap_auth(config: &Config, login: &str, tokens: Option<&Tokens>) -> ImapAuthConfig {
     if let (Some(oauth_cfg), Some(tokens)) = (&config.oauth, tokens) {
         return ImapAuthConfig::OAuth2(OAuth2Config {
             method: OAuth2Method::XOAuth2,
@@ -51,6 +51,12 @@ fn build_imap_auth(config: &Config, tokens: Option<&Tokens>) -> ImapAuthConfig {
         });
     }
 
+    if let Some(pw) = crate::auth::token_store::load_password(login)
+        .or_else(|| crate::auth::token_store::load_password(&config.account.email))
+    {
+        return ImapAuthConfig::Password(PasswordConfig(Secret::new_raw(pw)));
+    }
+
     // Fallback to password_command
     let cmd = config
         .imap
@@ -60,9 +66,14 @@ fn build_imap_auth(config: &Config, tokens: Option<&Tokens>) -> ImapAuthConfig {
     ImapAuthConfig::Password(PasswordConfig(Secret::new_command(cmd)))
 }
 
-/// Determine the SMTP auth config — OAuth if tokens provided, otherwise password_command.
+/// Determine the SMTP auth config — OAuth if tokens provided, otherwise keyring password or password_command.
 /// Takes pre-loaded tokens to avoid calling keyring inside an async runtime.
-fn build_smtp_auth(config: &Config, smtp_password_cmd: &Option<String>, tokens: Option<&Tokens>) -> SmtpAuthConfig {
+fn build_smtp_auth(
+    config: &Config,
+    login: &str,
+    smtp_password_cmd: &Option<String>,
+    tokens: Option<&Tokens>,
+) -> SmtpAuthConfig {
     if let (Some(oauth_cfg), Some(tokens)) = (&config.oauth, tokens) {
         return SmtpAuthConfig::OAuth2(OAuth2Config {
             method: OAuth2Method::XOAuth2,
@@ -77,6 +88,12 @@ fn build_smtp_auth(config: &Config, smtp_password_cmd: &Option<String>, tokens: 
             pkce: true,
             ..Default::default()
         });
+    }
+
+    if let Some(pw) = crate::auth::token_store::load_password(login)
+        .or_else(|| crate::auth::token_store::load_password(&config.account.email))
+    {
+        return SmtpAuthConfig::Password(PasswordConfig(Secret::new_raw(pw)));
     }
 
     // Fallback to password_command
@@ -102,8 +119,8 @@ pub fn build_imap_context(
         host: config.imap.host.clone(),
         port: config.imap.port,
         encryption: map_encryption(&config.imap.encryption),
-        login,
-        auth: build_imap_auth(config, tokens),
+        login: login.clone(),
+        auth: build_imap_auth(config, &login, tokens),
         ..Default::default()
     });
 
@@ -132,7 +149,7 @@ pub async fn build_smtp_backend(
         port: smtp_cfg.port,
         encryption: map_encryption(&smtp_cfg.encryption),
         login: login.clone(),
-        auth: build_smtp_auth(config, &smtp_cfg.password_command, tokens),
+        auth: build_smtp_auth(config, &login, &smtp_cfg.password_command, tokens),
         ..Default::default()
     });
 
@@ -165,8 +182,8 @@ pub async fn build_smtp_backend(
                             host: smtp_cfg.host.clone(),
                             port: smtp_cfg.port,
                             encryption: map_encryption(&smtp_cfg.encryption),
-                            login: retry_login,
-                            auth: build_smtp_auth(config, &smtp_cfg.password_command, Some(&refreshed)),
+                            login: retry_login.clone(),
+                            auth: build_smtp_auth(config, &retry_login, &smtp_cfg.password_command, Some(&refreshed)),
                             ..Default::default()
                         });
                         let retry_ctx = SmtpContextBuilder::new(account_config.clone(), retry_cfg);

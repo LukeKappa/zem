@@ -8,6 +8,11 @@ use scraper::node::Element;
 use scraper::{Html, Node};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::gmail_api::{
+    AuthResultsSummary, CalendarInvite, UnsubscribeInfo, normalize_gmail_address,
+};
+use crate::backend::types::{EnvelopeSummary, NudgeItem};
+
 pub const RICH_PAYLOAD_PREFIX: &str = "<!--ZEM_RICH_V1-->\n";
 
 /// Maximum number of inline CID images serialized per message.
@@ -27,12 +32,56 @@ pub struct InlineImageData {
     pub filename: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    /// 0-based index in `mail_parser::Message::attachments()` for on-demand download.
+    pub index: usize,
+    /// Display filename (sanitized fallback if omitted by sender).
+    pub filename: String,
+    /// Lowercased MIME type (e.g. `"application/pdf"`, `"image/png"`).
+    pub mime: String,
+    /// Exact raw byte length of the attachment.
+    pub size_bytes: usize,
+    /// Optional normalized Content-ID.
+    #[serde(default)]
+    pub content_id: Option<String>,
+}
+
+/// Human-readable byte size formatting for attachment pills (e.g. `"842 B"`, `"14.2 KB"`, `"2.4 MB"`).
+pub fn format_file_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RichEmailPayload {
     pub html: Option<String>,
     pub text: Option<String>,
     #[serde(default)]
     pub inline_images: Vec<InlineImageData>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentMeta>,
+    /// True once extracted by a version of Zem that records attachment metadata.
+    /// Older cached payloads deserialize as `false` so online refreshes backfill attachments.
+    #[serde(default)]
+    pub attachments_parsed: bool,
+    #[serde(default)]
+    pub auth_results: Option<AuthResultsSummary>,
+    #[serde(default)]
+    pub unsubscribe: Option<UnsubscribeInfo>,
+    #[serde(default)]
+    pub calendar_invite: Option<CalendarInvite>,
 }
 
 impl RichEmailPayload {
@@ -114,6 +163,7 @@ pub enum RichBlock {
     ListItem {
         text: String,
         spans: Vec<InlineSpan>,
+        ordered_index: Option<usize>,
     },
     CodeBlock {
         text: String,
@@ -125,6 +175,7 @@ pub enum RichBlock {
         bg_color: Option<u32>,
         text_color: Option<u32>,
         align: TextAlign,
+        border_radius: Option<f32>,
     },
     Image {
         source: RichImageSource,
@@ -138,6 +189,7 @@ pub enum RichBlock {
     /// Horizontal multi-column row (e.g. compact `<tr>` with 2–4 `<td>` cells such as icon + text or side-by-side actions).
     Row {
         cells: Vec<Vec<RichBlock>>,
+        align: TextAlign,
     },
     /// Styled container card (e.g. bordered or shaded `<div>`/`<table>`/`<td>` panel).
     Card {
@@ -152,10 +204,16 @@ pub enum RichBlock {
 #[derive(Clone, Debug)]
 pub struct RichDocument {
     pub blocks: Vec<RichBlock>,
+    pub quoted_blocks: Vec<RichBlock>,
     pub raw_text: String,
     pub raw_html: Option<String>,
+    pub body_bg: Option<u32>,
     pub remote_image_count: usize,
     pub inline_image_count: usize,
+    pub attachments: Vec<AttachmentMeta>,
+    pub auth_results: Option<AuthResultsSummary>,
+    pub unsubscribe: Option<UnsubscribeInfo>,
+    pub calendar_invite: Option<CalendarInvite>,
     pub truncated: bool,
 }
 
@@ -193,6 +251,11 @@ impl RichDocument {
             if let Some(ref html) = payload.html {
                 let mut doc = parse_html_to_document(html, &cid_map, &raw_text);
                 doc.raw_html = Some(html.clone());
+                doc.attachments = payload.attachments;
+                doc.auth_results = payload.auth_results;
+                doc.unsubscribe = payload.unsubscribe;
+                doc.calendar_invite = payload.calendar_invite;
+                split_trailing_quotes(&mut doc);
                 if doc.inline_image_count == 0 && !extra_images.is_empty() {
                     for (name, img) in extra_images.into_iter().take(4) {
                         doc.inline_image_count += 1;
@@ -211,6 +274,11 @@ impl RichDocument {
             }
 
             let mut doc = parse_plain_text_document(&raw_text);
+            doc.attachments = payload.attachments;
+            doc.auth_results = payload.auth_results;
+            doc.unsubscribe = payload.unsubscribe;
+            doc.calendar_invite = payload.calendar_invite;
+            split_trailing_quotes(&mut doc);
             for (name, img) in extra_images.into_iter().take(4) {
                 doc.inline_image_count += 1;
                 doc.blocks.push(RichBlock::Image {
@@ -377,10 +445,16 @@ fn parse_plain_text_document(text: &str) -> RichDocument {
 
     RichDocument {
         blocks,
+        quoted_blocks: Vec::new(),
         raw_text: text.to_string(),
         raw_html: None,
+        body_bg: None,
         remote_image_count: 0,
         inline_image_count: 0,
+        attachments: Vec::new(),
+        auth_results: None,
+        unsubscribe: None,
+        calendar_invite: None,
         truncated,
     }
 }
@@ -567,9 +641,15 @@ fn parse_html_to_document(
         .find(|n| matches!(n.value(), Node::Element(el) if el.name().eq_ignore_ascii_case("body")))
         .unwrap_or_else(|| document.tree.root());
 
+    let body_bg = match start_node.value() {
+        Node::Element(el) => parse_element_style(el).bg_color,
+        _ => None,
+    };
+
     let mut blocks = Vec::new();
     let base_state = InheritedState::default();
     walk_children(start_node, &mut ctx, base_state, &mut blocks);
+    group_consecutive_small_images(&mut blocks);
 
     if blocks.is_empty() && !raw_text.trim().is_empty() {
         blocks = parse_plain_text_document(raw_text).blocks;
@@ -577,10 +657,16 @@ fn parse_html_to_document(
 
     RichDocument {
         blocks,
+        quoted_blocks: Vec::new(),
         raw_text: raw_text.to_string(),
         raw_html: None,
+        body_bg,
         remote_image_count: ctx.remote_image_count,
         inline_image_count: ctx.inline_image_count,
+        attachments: Vec::new(),
+        auth_results: None,
+        unsubscribe: None,
+        calendar_invite: None,
         truncated: ctx.truncated,
     }
 }
@@ -608,6 +694,8 @@ impl<'a> WalkContext<'a> {
 struct InheritedState {
     quote_depth: usize,
     in_list_item: bool,
+    ordered_list: bool,
+    list_item_index: Option<usize>,
     in_pre: bool,
     heading_level: Option<u8>,
     align: TextAlign,
@@ -623,6 +711,7 @@ fn walk_children(
     out: &mut Vec<RichBlock>,
 ) {
     let mut inline_buf = InlineBuffer::default();
+    let mut ol_counter: usize = 0;
 
     for child in parent.children() {
         if ctx.truncated {
@@ -736,6 +825,12 @@ fn walk_children(
                         flush_inline_buf(&mut inline_buf, state, ctx, out);
                         let mut next = state;
                         next.in_list_item = true;
+                        if state.ordered_list {
+                            ol_counter += 1;
+                            next.list_item_index = Some(ol_counter);
+                        } else {
+                            next.list_item_index = None;
+                        }
                         walk_children(child, ctx, next, out);
                     }
                     "pre" => {
@@ -753,6 +848,12 @@ fn walk_children(
                         flush_inline_buf(&mut inline_buf, state, ctx, out);
                         let style = parse_element_style(el);
                         let mut next = state;
+                        if el
+                            .attr("class")
+                            .is_some_and(|c| c.contains("gmail_quote"))
+                        {
+                            next.quote_depth += 1;
+                        }
                         if tag == "center" {
                             next.align = TextAlign::Center;
                         } else if let Some(a) = style.align {
@@ -763,6 +864,18 @@ fn walk_children(
                         }
                         if style.text_color.is_some() {
                             next.text_color = style.text_color;
+                        }
+                        if tag == "ol" {
+                            next.ordered_list = true;
+                        } else if tag == "ul" {
+                            next.ordered_list = false;
+                        }
+                        if next.heading_level.is_none()
+                            && matches!(tag.as_str(), "div" | "p")
+                            && style.font_size.is_some_and(|fs| fs >= 20.0)
+                            && !contains_rich_descendant(child)
+                        {
+                            next.heading_level = Some(2);
                         }
 
                         // Detect visually distinct card containers (explicit border or shaded background, max 1 level deep)
@@ -787,6 +900,7 @@ fn walk_children(
                                             bg_color,
                                             text_color,
                                             align,
+                                            border_radius,
                                         } if *is_button || label.chars().count() <= 60 => {
                                             // Promote bulletproof table-cell CTA buttons (and don't double-wrap <a> buttons)
                                             out.push(RichBlock::Link {
@@ -796,6 +910,7 @@ fn walk_children(
                                                 bg_color: bg_color.or(style.bg_color),
                                                 text_color: text_color.or(style.text_color),
                                                 align: *align,
+                                                border_radius: border_radius.or(style.border_radius),
                                             });
                                             continue;
                                         }
@@ -821,6 +936,7 @@ fn walk_children(
                                                     .or(*text_color)
                                                     .or(style.text_color),
                                                 align: *align,
+                                                border_radius: style.border_radius,
                                             });
                                             continue;
                                         }
@@ -883,7 +999,22 @@ fn handle_anchor(
         .map(str::to_string);
 
     let Some(url) = href else {
-        walk_children(node, ctx, state, out);
+        if !contains_rich_descendant(node) {
+            let st = parse_element_style(el);
+            let txt = collect_plain_text(node);
+            if !txt.trim().is_empty() {
+                inline_buf.push_styled(
+                    txt,
+                    st.bold || state.bold,
+                    false,
+                    None,
+                    st.text_color.or(state.text_color),
+                );
+            }
+        } else {
+            flush_inline_buf(inline_buf, state, ctx, out);
+            walk_children(node, ctx, state, out);
+        }
         return;
     };
 
@@ -965,6 +1096,7 @@ fn handle_anchor(
             bg_color: style.bg_color,
             text_color: style.text_color,
             align: style.align.unwrap_or(state.align),
+            border_radius: style.border_radius,
         });
     }
 }
@@ -1117,7 +1249,11 @@ fn handle_table_row(
             if idx == 0 {
                 if let RichBlock::Paragraph { text, spans, .. } = blk {
                     if ctx.take_budget() {
-                        out.push(RichBlock::ListItem { text, spans });
+                        out.push(RichBlock::ListItem {
+                            text,
+                            spans,
+                            ordered_index: None,
+                        });
                     }
                     continue;
                 }
@@ -1127,7 +1263,17 @@ fn handle_table_row(
         return;
     }
 
-    // Keep horizontal layout for compact 2–4 column rows (allow nested badge Cards when alongside an icon cell)
+    // Keep horizontal layout for compact 2–4 column rows, or up to 8 icon-only cells.
+    let all_icon_cells = rendered_cells.iter().all(|c| {
+        c.len() == 1
+            && matches!(
+                c[0],
+                RichBlock::Image { width, height, .. }
+                    if (width.is_some() || height.is_some())
+                        && width.map_or(true, |w| w <= 160.0)
+                        && height.map_or(true, |h| h <= 64.0)
+            )
+    });
     let has_icon_cell = rendered_cells.iter().any(|c| {
         c.len() == 1
             && matches!(
@@ -1137,25 +1283,71 @@ fn handle_table_row(
                 } if w <= 48.0
             )
     });
-    let is_compact = rendered_cells.len() <= 4
-        && rendered_cells.iter().all(|c| {
-            c.len() <= 4
-                && (has_icon_cell
-                    || !c
-                        .iter()
-                        .any(|b| matches!(b, RichBlock::Card { .. } | RichBlock::Row { .. })))
-        });
+    let is_compact = (all_icon_cells && rendered_cells.len() <= 8)
+        || (rendered_cells.len() <= 4
+            && rendered_cells.iter().all(|c| {
+                c.len() <= 4
+                    && (has_icon_cell
+                        || !c
+                            .iter()
+                            .any(|b| matches!(b, RichBlock::Card { .. } | RichBlock::Row { .. })))
+            }));
 
     if is_compact {
         if ctx.take_budget() {
+            let row_align = match tr_node.value() {
+                Node::Element(el) => parse_element_style(el).align.unwrap_or(state.align),
+                _ => state.align,
+            };
             out.push(RichBlock::Row {
                 cells: rendered_cells,
+                align: row_align,
             });
         }
     } else {
         for cell in rendered_cells {
             out.extend(cell);
         }
+    }
+}
+
+fn is_groupable_small_image(b: &RichBlock) -> bool {
+    matches!(
+        b,
+        RichBlock::Image { width, height, .. }
+            if (width.is_some() || height.is_some())
+                && width.map_or(true, |w| w <= 160.0)
+                && height.map_or(true, |h| h <= 64.0)
+    )
+}
+
+fn group_consecutive_small_images(blocks: &mut Vec<RichBlock>) {
+    for b in blocks.iter_mut() {
+        if let RichBlock::Card { children, .. } = b {
+            group_consecutive_small_images(children);
+        }
+    }
+    let old = std::mem::take(blocks);
+    let mut i = 0;
+    while i < old.len() {
+        if is_groupable_small_image(&old[i]) {
+            let mut j = i + 1;
+            while j < old.len() && j - i < 8 && is_groupable_small_image(&old[j]) {
+                j += 1;
+            }
+            if j - i >= 2 {
+                let align = match &old[i] {
+                    RichBlock::Image { align, .. } => *align,
+                    _ => TextAlign::Left,
+                };
+                let cells = old[i..j].iter().cloned().map(|img| vec![img]).collect();
+                blocks.push(RichBlock::Row { cells, align });
+                i = j;
+                continue;
+            }
+        }
+        blocks.push(old[i].clone());
+        i += 1;
     }
 }
 
@@ -1259,6 +1451,7 @@ fn flush_inline_buf(
         out.push(RichBlock::ListItem {
             text: content,
             spans,
+            ordered_index: state.list_item_index,
         });
     } else {
         out.push(RichBlock::Paragraph {
@@ -1350,13 +1543,6 @@ fn has_text_or_inline_siblings(node: NodeRef<'_, Node>) -> bool {
 /// on inner text elements. So `font-size:0` only hides leaf nodes (no child elements).
 fn is_hidden_node(node: NodeRef<'_, Node>, el: &Element) -> bool {
     if el.attr("hidden").is_some() {
-        return true;
-    }
-    if el
-        .attr("aria-hidden")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
         return true;
     }
     if let Some(style) = el.attr("style") {
@@ -1757,7 +1943,7 @@ fn flatten_blocks_to_plain(blocks: &[RichBlock], out: &mut String) {
                 }
                 out.push_str(&format!("{label} ({url})"));
             }
-            RichBlock::Row { cells } => {
+            RichBlock::Row { cells, .. } => {
                 for cell in cells {
                     flatten_blocks_to_plain(cell, out);
                 }
@@ -1826,7 +2012,7 @@ fn count_matches_in_blocks(blocks: &[RichBlock], query: &str) -> usize {
             RichBlock::Link { label, .. } => {
                 total += find_case_insensitive_ranges(label, query).len();
             }
-            RichBlock::Row { cells } => {
+            RichBlock::Row { cells, .. } => {
                 for cell in cells {
                     total += count_matches_in_blocks(cell, query);
                 }
@@ -1848,4 +2034,243 @@ impl RichDocument {
         }
         count_matches_in_blocks(&self.blocks, query)
     }
+}
+
+fn split_trailing_quotes(doc: &mut RichDocument) {
+    let first_non_quote = doc
+        .blocks
+        .iter()
+        .position(|b| !matches!(b, RichBlock::Quote { .. }));
+    if first_non_quote.is_none() {
+        return;
+    }
+    let mut split_at = doc.blocks.len();
+    while split_at > 0 && matches!(doc.blocks[split_at - 1], RichBlock::Quote { .. }) {
+        split_at -= 1;
+    }
+    if split_at > 0 && split_at < doc.blocks.len() {
+        doc.quoted_blocks = doc.blocks.split_off(split_at);
+    }
+}
+
+/// Detect whether the user mentions an attachment in `body` when `attachment_count == 0`.
+pub fn detect_forgotten_attachment(body: &str, attachment_count: usize) -> bool {
+    if attachment_count > 0 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "attached",
+        "attachment",
+        "attachments",
+        "see attached",
+        "find attached",
+        "enclosed",
+        "i've attached",
+        "i have attached",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// Detect whether Reply-All is being sent from an address not listed in the original To/Cc headers.
+pub fn detect_reply_all_outside_recipient(account_email: &str, to: &str, cc: &str) -> bool {
+    let me = normalize_gmail_address(account_email);
+    if me.is_empty() {
+        return false;
+    }
+    let combined = format!("{to}, {cc}").to_ascii_lowercase();
+    if combined.trim().is_empty() {
+        return false;
+    }
+    !combined
+        .split([',', ';'])
+        .filter_map(|part| {
+            let s = part.trim();
+            if let Some((_, inside)) = s.split_once('<') {
+                inside.split('>').next().map(str::trim)
+            } else {
+                Some(s)
+            }
+        })
+        .any(|addr| normalize_gmail_address(addr) == me)
+}
+
+/// Local Nudge heuristic: surface unanswered received emails (>3 days old)
+/// and unreturned sent emails (>3 days old).
+pub fn compute_nudges(
+    envelopes: &[EnvelopeSummary],
+    account_email: &str,
+    now_epoch: i64,
+) -> Vec<NudgeItem> {
+    const THREE_DAYS: i64 = 3 * 86_400;
+    let me = normalize_gmail_address(account_email);
+    let mut nudges = Vec::new();
+    for env in envelopes {
+        if env.is_muted || env.snooze_until.is_some() {
+            continue;
+        }
+        let date_str = if !env.raw_date.trim().is_empty() {
+            env.raw_date.trim()
+        } else {
+            env.date.trim()
+        };
+        let Some(ts) = parse_iso_date_prefix(date_str) else {
+            continue;
+        };
+        let age = now_epoch - ts;
+        if age >= THREE_DAYS && age <= 30 * 86_400 {
+            let from_norm = normalize_gmail_address(
+                env.from
+                    .split('<')
+                    .nth(1)
+                    .and_then(|s| s.split('>').next())
+                    .unwrap_or(&env.from),
+            );
+            if !me.is_empty() && from_norm == me {
+                nudges.push(NudgeItem {
+                    uid: env.id.clone(),
+                    reason: format!("Sent {} days ago. Follow up?", age / 86_400),
+                });
+            } else if !env.is_read {
+                nudges.push(NudgeItem {
+                    uid: env.id.clone(),
+                    reason: format!("Received {} days ago. Reply?", age / 86_400),
+                });
+            }
+        }
+    }
+    nudges
+}
+
+fn parse_iso_date_prefix(s: &str) -> Option<i64> {
+    if s.len() < 10 {
+        return None;
+    }
+    let parts: Vec<&str> = s[..10].split(['-', '/']).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let year: i64 = parts[0].parse().ok()?;
+    let month: i64 = parts[1].parse().ok()?;
+    let day: i64 = parts[2].parse().ok()?;
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400)
+}
+
+/// Convert lightweight compose text (`**bold**`, `*italic*`, `_italic_`, `> quote`, `- `/`• ` lists)
+/// into sanitized HTML for `multipart/alternative` rich email sending.
+pub fn compose_text_to_html(text: &str) -> String {
+    fn escape_html(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn format_inline(raw: &str) -> String {
+        let escaped = escape_html(raw);
+        let mut out = String::with_capacity(escaped.len());
+        let bytes = escaped.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"**") {
+                if let Some(end) = escaped[i + 2..].find("**") {
+                    if end > 0 {
+                        out.push_str("<strong>");
+                        out.push_str(&escaped[i + 2..i + 2 + end]);
+                        out.push_str("</strong>");
+                        i += 2 + end + 2;
+                        continue;
+                    }
+                }
+            }
+            if bytes[i] == b'*' || bytes[i] == b'_' {
+                let delim = bytes[i] as char;
+                if let Some(end) = escaped[i + 1..].find(delim) {
+                    if end > 0 && !escaped[i + 1..i + 1 + end].contains('\n') {
+                        out.push_str("<em>");
+                        out.push_str(&escaped[i + 1..i + 1 + end]);
+                        out.push_str("</em>");
+                        i += 1 + end + 1;
+                        continue;
+                    }
+                }
+            }
+            let ch = escaped[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    let mut html = String::from(
+        "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.5;\">",
+    );
+    let mut in_list = false;
+    let mut in_quote = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let is_bullet = trimmed.starts_with("- ") || trimmed.starts_with("• ");
+        let is_quote = trimmed.starts_with("> ") || trimmed == ">";
+
+        if !is_bullet && in_list {
+            html.push_str("</ul>");
+            in_list = false;
+        }
+        if !is_quote && in_quote {
+            html.push_str("</blockquote>");
+            in_quote = false;
+        }
+
+        if is_bullet {
+            if !in_list {
+                html.push_str("<ul style=\"margin:6px 0;padding-left:20px;\">");
+                in_list = true;
+            }
+            let item = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("• "))
+                .unwrap_or(trimmed);
+            html.push_str("<li>");
+            html.push_str(&format_inline(item));
+            html.push_str("</li>");
+        } else if is_quote {
+            if !in_quote {
+                html.push_str("<blockquote style=\"margin:6px 0;padding-left:12px;border-left:3px solid #ccc;color:#555;\">");
+                in_quote = true;
+            }
+            let q = trimmed.strip_prefix("> ").unwrap_or("");
+            html.push_str(&format_inline(q));
+            html.push_str("<br>");
+        } else if line.trim().is_empty() {
+            html.push_str("<br>");
+        } else {
+            html.push_str("<p style=\"margin:0 0 8px 0;\">");
+            html.push_str(&format_inline(line));
+            html.push_str("</p>");
+        }
+    }
+
+    if in_list {
+        html.push_str("</ul>");
+    }
+    if in_quote {
+        html.push_str("</blockquote>");
+    }
+    html.push_str("</div>");
+    html
 }

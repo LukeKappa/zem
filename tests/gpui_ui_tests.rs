@@ -38,6 +38,7 @@ fn test_config() -> Config {
             credentials_file: None,
             redirect_uri: None,
         }),
+        preferences: Default::default(),
     }
 }
 
@@ -63,6 +64,7 @@ fn sample_envelope(id: &str, subject: &str, is_read: bool) -> EnvelopeSummary {
         raw_date: "2026-12-03T10:00:00Z".into(),
         message_id: format!("<{id}@example.com>"),
         is_read,
+        ..Default::default()
     }
 }
 
@@ -433,6 +435,9 @@ fn test_compose_reply_reply_all_forward_and_send_flow(cx: &mut TestAppContext) {
     ws.update(vcx, |w, cx| {
         w.open_compose(cx);
         w.send_compose(cx);
+        if let Some(pending) = w.pending_undo.as_ref().map(|p| p.id) {
+            w.commit_pending_send_if_matching(pending, cx);
+        }
     });
     vcx.run_until_parked();
     ws.read_with(vcx, |w, _| {
@@ -450,6 +455,9 @@ fn test_compose_reply_reply_all_forward_and_send_flow(cx: &mut TestAppContext) {
         w.active_input = ActiveInput::ComposeBody;
         w.handle_text_input("Body line", cx);
         w.send_compose(cx);
+        if let Some(pending) = w.pending_undo.as_ref().map(|p| p.id) {
+            w.commit_pending_send_if_matching(pending, cx);
+        }
     });
     vcx.run_until_parked();
     match cmd_rx.try_recv() {
@@ -464,7 +472,21 @@ fn test_compose_reply_reply_all_forward_and_send_flow(cx: &mut TestAppContext) {
             assert_eq!(subject, "Self Test");
             assert_eq!(body, "Body line");
         }
-        _ => panic!("Expected SendEmail from Compose"),
+        Ok(BackendCommand::SendRichEmail {
+            from,
+            to,
+            subject,
+            text_body,
+            html_body,
+            ..
+        }) => {
+            assert_eq!(from, "luke.s.esterhuizen@gmail.com");
+            assert_eq!(to, "luke.s.esterhuizen@gmail.com");
+            assert_eq!(subject, "Self Test");
+            assert_eq!(text_body, "Body line");
+            assert!(html_body.is_some());
+        }
+        _ => panic!("Expected SendEmail/SendRichEmail from Compose"),
     }
 
     // 2. Reply & Reply All
@@ -490,10 +512,13 @@ fn test_compose_reply_reply_all_forward_and_send_flow(cx: &mut TestAppContext) {
     ws.update(vcx, |w, cx| {
         w.handle_text_input("Sounds good!", cx);
         w.send_compose(cx);
+        if let Some(pending) = w.pending_undo.as_ref().map(|p| p.id) {
+            w.commit_pending_send_if_matching(pending, cx);
+        }
     });
     assert!(matches!(
         cmd_rx.try_recv(),
-        Ok(BackendCommand::SendEmail { .. })
+        Ok(BackendCommand::SendEmail { .. } | BackendCommand::SendRichEmail { .. })
     ));
 
     // 3. Forward
@@ -508,10 +533,13 @@ fn test_compose_reply_reply_all_forward_and_send_flow(cx: &mut TestAppContext) {
     ws.update(vcx, |w, cx| {
         w.handle_text_input("luke.s.esterhuizen@gmail.com", cx);
         w.send_compose(cx);
+        if let Some(pending) = w.pending_undo.as_ref().map(|p| p.id) {
+            w.commit_pending_send_if_matching(pending, cx);
+        }
     });
     assert!(matches!(
         cmd_rx.try_recv(),
-        Ok(BackendCommand::SendEmail { .. })
+        Ok(BackendCommand::SendEmail { .. } | BackendCommand::SendRichEmail { .. })
     ));
 
     // 4. Command Palette execution
@@ -570,6 +598,7 @@ fn test_search_bar_and_ctrl_k_email_search_flow(cx: &mut TestAppContext) {
                     raw_date: "2026-12-03T12:00:00Z".into(),
                     message_id: "<10@spotify.com>".into(),
                     is_read: true,
+                    ..Default::default()
                 }],
             },
             cx,
@@ -636,6 +665,7 @@ fn test_search_bar_and_ctrl_k_email_search_flow(cx: &mut TestAppContext) {
                         raw_date: "2026-11-01T12:00:00Z".into(),
                         message_id: "<99@spotify.com>".into(),
                         is_read: true,
+                        ..Default::default()
                     },
                 )],
                 from_server: true,

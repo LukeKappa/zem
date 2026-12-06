@@ -161,3 +161,40 @@ pub fn clear_tokens(email: &str) {
     clear_keyring_entries(email);
     clear_fallback();
 }
+
+const PASSWORD_SERVICE: &str = "zem-mail-password";
+
+/// Store an IMAP/SMTP app password in the OS keyring.
+pub fn save_password(email: &str, password: &str) -> Result<(), String> {
+    if email.trim().is_empty() || password.is_empty() {
+        return Err("Email and password must not be empty".into());
+    }
+    let entry = keyring::Entry::new(PASSWORD_SERVICE, email.trim())
+        .map_err(|e| format!("keyring entry error: {e}"))?;
+    entry
+        .set_password(password)
+        .map_err(|e| format!("keyring set password: {e}"))
+}
+
+/// Load a stored IMAP/SMTP app password from the OS keyring.
+pub fn load_password(email: &str) -> Option<String> {
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    keyring::Entry::new(PASSWORD_SERVICE, trimmed)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .filter(|p| !p.is_empty())
+}
+
+/// Delete a stored IMAP/SMTP app password from the OS keyring.
+pub fn clear_password(email: &str) {
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(entry) = keyring::Entry::new(PASSWORD_SERVICE, trimmed) {
+        let _ = entry.delete_credential();
+    }
+}

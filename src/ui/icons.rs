@@ -39,10 +39,12 @@ pub enum IconName {
     WindowMinimize,
     WindowMaximize,
     WindowRestore,
+    Attach,
+    Download,
 }
 
 impl IconName {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 34] = [
         Self::Mail,
         Self::Inbox,
         Self::Star,
@@ -75,6 +77,8 @@ impl IconName {
         Self::WindowMinimize,
         Self::WindowMaximize,
         Self::WindowRestore,
+        Self::Attach,
+        Self::Download,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -111,6 +115,8 @@ impl IconName {
             Self::WindowMinimize => "icons/window_minimize.svg",
             Self::WindowMaximize => "icons/window_maximize.svg",
             Self::WindowRestore => "icons/window_restore.svg",
+            Self::Attach => "icons/attach.svg",
+            Self::Download => "icons/download.svg",
         }
     }
 
@@ -180,6 +186,10 @@ impl IconName {
             Self::WindowMaximize => r##"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><path d="M416 448H96a32.09 32.09 0 01-32-32V96a32.09 32.09 0 0132-32h320a32.09 32.09 0 0132 32v320a32.09 32.09 0 01-32 32z" fill="none" stroke="#000000" stroke-linecap="round" stroke-linejoin="round" stroke-width="32"/></svg>"##.as_bytes(),
             // copy-outline
             Self::WindowRestore => r##"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect x="128" y="128" width="336" height="336" rx="57" ry="57" fill="none" stroke="#000000" stroke-linejoin="round" stroke-width="32"/><path d="M383.5 128l.5-24a56.16 56.16 0 00-56-56H112a64.19 64.19 0 00-64 64v216a56.16 56.16 0 0056 56h24" fill="none" stroke="#000000" stroke-linecap="round" stroke-linejoin="round" stroke-width="32"/></svg>"##.as_bytes(),
+            // attach-outline
+            Self::Attach => r##"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><path d="M216.08 192v143.85a40.08 40.08 0 0080.15 0l.13-188.55a67.94 67.94 0 10-135.87 0v189.82a95.51 95.51 0 10191 0V159.74" fill="none" stroke="#000000" stroke-linecap="round" stroke-miterlimit="10" stroke-width="32"/></svg>"##.as_bytes(),
+            // download-outline
+            Self::Download => r##"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><path d="M336 176h40a40 40 0 0140 40v208a40 40 0 01-40 40H136a40 40 0 01-40-40V216a40 40 0 0140-40h40" fill="none" stroke="#000000" stroke-linecap="round" stroke-linejoin="round" stroke-width="32"/><path fill="none" stroke="#000000" stroke-linecap="round" stroke-linejoin="round" stroke-width="32" d="M176 272l80 80 80-80M256 48v288"/></svg>"##.as_bytes(),
         }
     }
 }

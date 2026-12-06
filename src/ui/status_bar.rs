@@ -118,6 +118,7 @@ impl Render for StatusBar {
                     .child(
                         h_flex()
                             .id("status-sync-now")
+                            .debug_selector(|| "status-sync-now".into())
                             .px(px(5.))
                             .py(px(1.))
                             .gap(px(4.))
@@ -191,6 +192,7 @@ impl Render for StatusBar {
                     .child(
                         h_flex()
                             .id("status-theme-cycle")
+                            .debug_selector(|| "status-theme-cycle".into())
                             .px(px(5.))
                             .gap(px(4.))
                             .items_center()

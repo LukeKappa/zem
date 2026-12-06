@@ -38,6 +38,7 @@ async fn setup_worker_offline() -> (Sender<BackendCommand>, Receiver<BackendEven
             password_command: Some("echo pass".into()),
         }),
         oauth: None,
+        preferences: Default::default(),
     };
 
     std::thread::spawn(move || {
@@ -88,6 +89,7 @@ async fn test_list_envelopes_serves_cache_first() {
         raw_date: "0".into(),
         message_id: "".into(),
         is_read: false,
+        ..Default::default()
     };
     cache.save_envelopes("INBOX", &[env]).unwrap();
 
@@ -272,6 +274,7 @@ async fn test_switch_account_clears_previous_account_cache() {
         },
         smtp: None,
         oauth: None,
+        preferences: Default::default(),
     };
 
     let tokens = zem::auth::token_store::Tokens {
@@ -328,6 +331,7 @@ async fn test_search_emails_serves_cache_matches() {
                 raw_date: "2026-12-03T10:00:00Z".into(),
                 message_id: "<501@reddit.com>".into(),
                 is_read: false,
+                ..Default::default()
             }],
         )
         .unwrap();

@@ -181,6 +181,7 @@ impl Render for TitleBar {
                                     .child(
                                         div()
                                             .id("title-sidebar-toggle")
+                                            .debug_selector(|| "title-sidebar-toggle".into())
                                             .w(px(28.))
                                             .h(px(28.))
                                             .rounded(theme.radius_md)

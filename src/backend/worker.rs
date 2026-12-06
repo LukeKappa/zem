@@ -225,6 +225,37 @@ pub async fn worker_loop(
         tokio::time::Instant::now() + std::time::Duration::from_secs(120),
         std::time::Duration::from_secs(120),
     );
+    let mut parity_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(15),
+    );
+
+    if let Some(c) = cache.as_ref() {
+        let labels = c.load_labels();
+        if !labels.is_empty() {
+            let _ = event_tx.send(BackendEvent::LabelsLoaded(labels));
+        }
+        let snoozed = c.load_snoozed();
+        if !snoozed.is_empty() {
+            let _ = event_tx.send(BackendEvent::SnoozedLoaded(snoozed));
+        }
+        let scheduled = c.load_scheduled_sends();
+        if !scheduled.is_empty() {
+            let _ = event_tx.send(BackendEvent::ScheduledLoaded(scheduled));
+        }
+        let templates = c.load_templates();
+        if !templates.is_empty() {
+            let _ = event_tx.send(BackendEvent::TemplatesLoaded(templates));
+        }
+        let filters = c.load_local_filters();
+        if !filters.is_empty() {
+            let _ = event_tx.send(BackendEvent::FiltersLoaded(filters));
+        }
+        let compose_drafts = c.load_compose_drafts();
+        if !compose_drafts.is_empty() {
+            let _ = event_tx.send(BackendEvent::ComposeDraftsLoaded(compose_drafts));
+        }
+    }
 
     let (idle_tx, idle_rx) = flume::unbounded();
     let mut idle_task = IdleTask::new();
@@ -246,6 +277,9 @@ pub async fn worker_loop(
                     let _ = event_tx.send(BackendEvent::Status("New mail arrived (IDLE)".into()));
                     handle_list_envelopes(imap, &event_tx, &active_folder, cache.as_ref()).await;
                 }
+            }
+            _ = parity_interval.tick() => {
+                process_due_snoozes_and_scheduled(&smtp_backend, &event_tx, cache.as_ref()).await;
             }
             _ = sync_interval.tick() => {
                 if let Some(ref imap) = imap_backend {
@@ -428,19 +462,53 @@ pub async fn worker_loop(
                         }
                     }
                     BackendCommand::GetMessage { folder, uid } => {
-                        // Cache-first: skip IMAP if body already cached
+                        // Cache-first: serve immediately if cached. If the cached body predates
+                        // attachment extraction and we are online, refresh from IMAP in place.
+                        let mut skip_imap = false;
                         if let Some(c) = cache.as_ref() {
                             if let Some(body) = c.load_message(&folder, &uid) {
+                                let has_current_attachments =
+                                    crate::ui::rich_body::RichEmailPayload::decode(&body)
+                                        .is_some_and(|p| p.attachments_parsed);
                                 let _ = event_tx.send(BackendEvent::MessageLoaded {
                                     folder: folder.clone(),
                                     uid: uid.clone(),
                                     body,
                                 });
-                                continue;
+                                if has_current_attachments || imap_backend.is_none() {
+                                    skip_imap = true;
+                                }
                             }
                         }
+                        if !skip_imap {
+                            if let Some(ref imap) = imap_backend {
+                                handle_get_message(imap, &event_tx, &folder, &uid, cache.as_ref())
+                                    .await;
+                            }
+                        }
+                    }
+                    BackendCommand::DownloadAttachment {
+                        folder,
+                        uid,
+                        attachment_index,
+                        filename,
+                        open_after_save,
+                    } => {
                         if let Some(ref imap) = imap_backend {
-                            handle_get_message(imap, &event_tx, &folder, &uid, cache.as_ref()).await;
+                            handle_download_attachment(
+                                imap,
+                                &event_tx,
+                                &folder,
+                                &uid,
+                                attachment_index,
+                                &filename,
+                                open_after_save,
+                            )
+                            .await;
+                        } else {
+                            let _ = event_tx.send(BackendEvent::Error(
+                                "Cannot download attachment while offline".into(),
+                            ));
                         }
                     }
                     BackendCommand::SendEmail { from, to, subject, body } => {
@@ -449,6 +517,20 @@ pub async fn worker_loop(
                     }
                     BackendCommand::Archive { folder, uid } => {
                         handle_archive(&event_tx, &folder, &uid, &config, cache.as_ref()).await;
+                    }
+                    BackendCommand::MoveEmail {
+                        folder,
+                        uid,
+                        target_folder,
+                    } => {
+                        handle_archive_or_move(
+                            &event_tx,
+                            &folder,
+                            &uid,
+                            &target_folder,
+                            cache.as_ref(),
+                        )
+                        .await;
                     }
                     BackendCommand::Delete { folder, uid } => {
                         handle_delete(&event_tx, &folder, &uid, &config, cache.as_ref()).await;
@@ -547,6 +629,350 @@ pub async fn worker_loop(
                             }
                         } else {
                             let _ = event_tx.send(BackendEvent::Error("Cannot sync: signed out".into()));
+                        }
+                    }
+                    BackendCommand::SendRichEmail {
+                        from,
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        text_body,
+                        html_body,
+                        in_reply_to,
+                        references,
+                        attachments,
+                    } => {
+                        let draft = Draft {
+                            from: from.clone(),
+                            to: to.clone(),
+                            subject: subject.clone(),
+                            body: text_body.clone(),
+                        };
+                        let mut loaded_attachments = Vec::new();
+                        for path_str in &attachments {
+                            let path = std::path::Path::new(path_str);
+                            match std::fs::read(path) {
+                                Ok(bytes) => {
+                                    let filename = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("attachment")
+                                        .to_string();
+                                    let mime = guess_mime_from_filename(&filename).to_string();
+                                    loaded_attachments.push(super::gmail_api::ComposeAttachment {
+                                        filename,
+                                        mime,
+                                        bytes,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = event_tx.send(BackendEvent::Error(format!(
+                                        "Failed to read attachment {path_str}: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        let raw = super::gmail_api::build_rfc5322_message(
+                            &super::gmail_api::ComposePayload {
+                                from,
+                                to,
+                                cc,
+                                bcc,
+                                subject,
+                                text_body,
+                                html_body,
+                                in_reply_to,
+                                references,
+                                attachments: loaded_attachments,
+                            },
+                        );
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            match api.send_raw_message(raw.as_bytes(), None).await {
+                                Ok(_) => {
+                                    let _ = event_tx.send(BackendEvent::EmailSent);
+                                }
+                                Err(_) => {
+                                    send_raw_smtp_or_queue(
+                                        &smtp_backend,
+                                        &event_tx,
+                                        raw.as_bytes(),
+                                        &draft,
+                                        cache.as_ref(),
+                                    )
+                                    .await;
+                                }
+                            }
+                        } else {
+                            send_raw_smtp_or_queue(
+                                &smtp_backend,
+                                &event_tx,
+                                raw.as_bytes(),
+                                &draft,
+                                cache.as_ref(),
+                            )
+                            .await;
+                        }
+                    }
+                    BackendCommand::PermanentDelete { folder, uid } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.delete_message(&folder, &uid);
+                        }
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            let _ = api.delete_message(&uid).await;
+                        }
+                        let _ = event_tx.send(BackendEvent::Status("Permanently deleted message".into()));
+                    }
+                    BackendCommand::ReportSpam { folder, uid } => {
+                        let folders = cache
+                            .as_ref()
+                            .map(|c| c.load_folders())
+                            .unwrap_or_default();
+                        let spam_folder =
+                            resolve_special_folder("spam", &config.account.folder_aliases, &folders);
+                        handle_archive_or_move(&event_tx, &folder, &uid, &spam_folder, cache.as_ref()).await;
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            let _ = api.modify_message(&uid, &["SPAM"], &["INBOX"]).await;
+                        }
+                    }
+                    BackendCommand::EmptyFolder { folder } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.save_envelopes(&folder, &[]);
+                        }
+                        let _ = event_tx.send(BackendEvent::EnvelopesLoaded {
+                            folder,
+                            envelopes: Vec::new(),
+                        });
+                    }
+                    BackendCommand::Snooze {
+                        folder,
+                        uid,
+                        wake_at_epoch,
+                    } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.save_snoozed(&super::types::SnoozedItem {
+                                folder: folder.clone(),
+                                uid: uid.clone(),
+                                wake_at_epoch,
+                            });
+                            let _ = event_tx.send(BackendEvent::SnoozedLoaded(c.load_snoozed()));
+                        }
+                        handle_archive(&event_tx, &folder, &uid, &config, cache.as_ref()).await;
+                    }
+                    BackendCommand::Unsnooze { folder, uid } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.delete_snoozed(&folder, &uid);
+                            let _ = event_tx.send(BackendEvent::SnoozedLoaded(c.load_snoozed()));
+                        }
+                        let _ = event_tx.send(BackendEvent::SnoozeWoken { folder, uid });
+                    }
+                    BackendCommand::SetMute { uid, muted, .. } => {
+                        if muted {
+                            if let Some(api) = gmail_api_for_config(&config) {
+                                let _ = api.modify_message(&uid, &[], &["INBOX"]).await;
+                            }
+                        }
+                    }
+                    BackendCommand::SetImportant { uid, important, .. } => {
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            if important {
+                                let _ = api.modify_message(&uid, &["IMPORTANT"], &[]).await;
+                            } else {
+                                let _ = api.modify_message(&uid, &[], &["IMPORTANT"]).await;
+                            }
+                        }
+                    }
+                    BackendCommand::SetStarType { uid, star, .. } => {
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            if star.is_some() {
+                                let _ = api.modify_message(&uid, &["STARRED"], &[]).await;
+                            } else {
+                                let _ = api.modify_message(&uid, &[], &["STARRED"]).await;
+                            }
+                        }
+                    }
+                    BackendCommand::ModifyLabels {
+                        uid,
+                        add,
+                        remove,
+                        ..
+                    } => {
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            let add_refs: Vec<&str> = add.iter().map(String::as_str).collect();
+                            let rem_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
+                            let _ = api.modify_message(&uid, &add_refs, &rem_refs).await;
+                        }
+                    }
+                    BackendCommand::CreateLabel {
+                        name,
+                        bg_color,
+                        text_color,
+                    } => {
+                        let mut label = super::types::UserLabel {
+                            id: name.to_lowercase().replace(' ', "_"),
+                            name: name.clone(),
+                            bg_color: bg_color.clone(),
+                            text_color: text_color.clone(),
+                            is_system: false,
+                        };
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            if let Ok(remote) = api
+                                .create_label(&name, bg_color.as_deref(), text_color.as_deref())
+                                .await
+                            {
+                                label.id = remote.id;
+                            }
+                        }
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.save_label(&label);
+                            let _ = event_tx.send(BackendEvent::LabelsLoaded(c.load_labels()));
+                        }
+                    }
+                    BackendCommand::DeleteLabel { id } => {
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            let _ = api.delete_label(&id).await;
+                        }
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.delete_label(&id);
+                            let _ = event_tx.send(BackendEvent::LabelsLoaded(c.load_labels()));
+                        }
+                    }
+                    BackendCommand::ScheduleSend(item) => {
+                        if let Some(c) = cache.as_ref() {
+                            let existing = c.load_scheduled_sends();
+                            if existing.len() >= 100 {
+                                let _ = event_tx.send(BackendEvent::Error(
+                                    "Gmail limit reached: max 100 scheduled emails".into(),
+                                ));
+                            } else {
+                                let _ = c.save_scheduled_send(&item);
+                                let _ = event_tx.send(BackendEvent::ScheduledLoaded(
+                                    c.load_scheduled_sends(),
+                                ));
+                                let _ = event_tx.send(BackendEvent::Status("Send scheduled".into()));
+                            }
+                        }
+                    }
+                    BackendCommand::CancelScheduledSend { id } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.delete_scheduled_send(id);
+                            let _ = event_tx.send(BackendEvent::ScheduledLoaded(
+                                c.load_scheduled_sends(),
+                            ));
+                        }
+                    }
+                    BackendCommand::SaveTemplate {
+                        name,
+                        subject,
+                        body,
+                    } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.save_template(&name, &subject, &body);
+                            let _ = event_tx.send(BackendEvent::TemplatesLoaded(c.load_templates()));
+                        }
+                    }
+                    BackendCommand::DeleteTemplate { id } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.delete_template(id);
+                            let _ = event_tx.send(BackendEvent::TemplatesLoaded(c.load_templates()));
+                        }
+                    }
+                    BackendCommand::SaveFilter(filter) => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.save_local_filter(&filter);
+                            let _ = event_tx.send(BackendEvent::FiltersLoaded(
+                                c.load_local_filters(),
+                            ));
+                        }
+                    }
+                    BackendCommand::DeleteFilter { id } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.delete_local_filter(id);
+                            let _ = event_tx.send(BackendEvent::FiltersLoaded(
+                                c.load_local_filters(),
+                            ));
+                        }
+                    }
+                    BackendCommand::SaveComposeDraft(draft) => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.save_compose_draft(&draft);
+                            let _ = event_tx.send(BackendEvent::ComposeDraftsLoaded(
+                                c.load_compose_drafts(),
+                            ));
+                        }
+                    }
+                    BackendCommand::DeleteComposeDraft { id } => {
+                        if let Some(c) = cache.as_ref() {
+                            let _ = c.delete_compose_draft(id);
+                            let _ = event_tx.send(BackendEvent::ComposeDraftsLoaded(
+                                c.load_compose_drafts(),
+                            ));
+                        }
+                    }
+                    BackendCommand::UpdateVacation(vac) => {
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            let payload = super::gmail_api::GmailVacationSettings {
+                                enable_auto_reply: vac.enabled,
+                                response_subject: Some(vac.subject.clone()),
+                                response_body_plain_text: Some(vac.body.clone()),
+                                restrict_to_contacts: Some(vac.restrict_to_contacts),
+                                restrict_to_domain: Some(vac.restrict_to_domain),
+                                ..Default::default()
+                            };
+                            let _ = api.update_vacation(&payload).await;
+                        }
+                        let _ = event_tx.send(BackendEvent::VacationLoaded(vac));
+                    }
+                    BackendCommand::GetRawSource { folder, uid } => {
+                        if let Some(c) = cache.as_ref() {
+                            if let Some(raw) = c.load_raw_source(&folder, &uid) {
+                                let _ = event_tx.send(BackendEvent::RawSourceLoaded {
+                                    folder,
+                                    uid,
+                                    raw,
+                                });
+                                continue;
+                            }
+                        }
+                        if let Some(ref imap) = imap_backend {
+                            let single_id = SingleId::from(uid.clone());
+                            let id = email::envelope::Id::from(&single_id);
+                            if let Ok(Ok(msgs)) = tokio::time::timeout(
+                                OP_TIMEOUT,
+                                GetMessages::get_messages(imap, &folder, &id),
+                            )
+                            .await
+                            {
+                                if let Some(msg) = msgs.first() {
+                                    if let Ok(raw_bytes) = msg.raw() {
+                                        let raw = String::from_utf8_lossy(raw_bytes).into_owned();
+                                        if let Some(c) = cache.as_ref() {
+                                            let _ = c.save_raw_source(&folder, &uid, &raw);
+                                        }
+                                        let _ = event_tx.send(BackendEvent::RawSourceLoaded {
+                                            folder,
+                                            uid,
+                                            raw,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BackendCommand::ImportEml { raw_rfc5322 } => {
+                        if let Some(api) = gmail_api_for_config(&config) {
+                            match api.import_message(&raw_rfc5322).await {
+                                Ok(_) => {
+                                    let _ = event_tx.send(BackendEvent::Status("Imported .eml message".into()));
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(BackendEvent::Error(e.to_string()));
+                                }
+                            }
+                        } else {
+                            let _ = event_tx.send(BackendEvent::Error(
+                                "Import requires an authenticated Gmail OAuth session".into(),
+                            ));
                         }
                     }
                 }
@@ -703,6 +1129,65 @@ async fn attempt_reconnect(
 }
 
 // ── Send or Queue ──────────────────────────────────────────────────
+
+async fn send_raw_smtp_or_queue(
+    smtp: &Option<Backend<SmtpContextSync>>,
+    tx: &flume::Sender<BackendEvent>,
+    raw: &[u8],
+    draft: &Draft,
+    cache: Option<&EmailCache>,
+) {
+    if let Some(smtp) = smtp {
+        match SendMessage::send_message(smtp, raw).await {
+            Ok(()) => {
+                let _ = tx.send(BackendEvent::EmailSent);
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::Error(format!("Send failed, queuing draft: {e}")));
+                if let Some(c) = cache {
+                    let action = super::types::PendingAction::SendEmail(draft.clone());
+                    let _ = c.save_pending_action(&action);
+                    let _ = tx.send(BackendEvent::DraftQueued);
+                }
+            }
+        }
+    } else if let Some(c) = cache {
+        let action = super::types::PendingAction::SendEmail(draft.clone());
+        let _ = c.save_pending_action(&action);
+        let _ = tx.send(BackendEvent::DraftQueued);
+    } else {
+        let _ = tx.send(BackendEvent::Error(
+            "SMTP not configured and no cache available.".into(),
+        ));
+    }
+}
+
+fn guess_mime_from_filename(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".txt") || lower.ends_with(".log") {
+        "text/plain"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else {
+        "application/octet-stream"
+    }
+}
 
 async fn handle_send_or_queue(
     smtp: &Option<Backend<SmtpContextSync>>,
@@ -1007,20 +1492,115 @@ async fn handle_search_envelopes<T: BackendContext>(
     }
 }
 
+/// Classify an envelope into a Gmail Inbox category tab using explicit labels first,
+/// then sender/subject heuristics for standard IMAP folders.
+pub fn classify_inbox_category(
+    from: &str,
+    subject: &str,
+    labels: &[String],
+) -> super::types::InboxCategory {
+    use super::types::InboxCategory;
+    for lbl in labels {
+        if let Some(cat) = InboxCategory::from_label_or_name(lbl) {
+            return cat;
+        }
+    }
+    let from_l = from.to_ascii_lowercase();
+    let subj_l = subject.to_ascii_lowercase();
+
+    const SOCIAL_DOMAINS: &[&str] = &[
+        "linkedin", "instagram", "facebook", "twitter", "x.com", "reddit", "discord", "twitch",
+        "youtube", "tiktok", "pinterest", "snapchat",
+    ];
+    if SOCIAL_DOMAINS.iter().any(|d| from_l.contains(d)) {
+        return InboxCategory::Social;
+    }
+
+    const FORUM_MARKERS: &[&str] = &[
+        "groups.google.com",
+        "discourse",
+        "rust-lang.org",
+        "mailing list",
+        "forum",
+        "listserv",
+    ];
+    if FORUM_MARKERS
+        .iter()
+        .any(|m| from_l.contains(m) || subj_l.contains(m))
+    {
+        return InboxCategory::Forums;
+    }
+
+    const PROMO_MARKERS: &[&str] = &[
+        "sale",
+        "promo",
+        "discount",
+        "% off",
+        "newsletter",
+        "deals",
+        "offer",
+        "indeed",
+        "marketing",
+        "special",
+        "limited time",
+        "countdown",
+        "invited",
+    ];
+    if PROMO_MARKERS
+        .iter()
+        .any(|m| from_l.contains(m) || subj_l.contains(m))
+    {
+        return InboxCategory::Promotions;
+    }
+
+    const UPDATE_MARKERS: &[&str] = &[
+        "receipt",
+        "invoice",
+        "order",
+        "security alert",
+        "verification",
+        "login",
+        "sign-in",
+        "pin",
+        "code",
+        "github.com",
+        "google play",
+        "statement",
+        "results",
+        "supplementary",
+        "noreply",
+        "no-reply",
+    ];
+    if UPDATE_MARKERS
+        .iter()
+        .any(|m| from_l.contains(m) || subj_l.contains(m))
+    {
+        return InboxCategory::Updates;
+    }
+
+    InboxCategory::Primary
+}
+
 fn map_envelopes(envelopes: &email::envelope::Envelopes) -> Vec<EnvelopeSummary> {
     envelopes
         .iter()
-        .map(|e| EnvelopeSummary {
-            id: e.id.clone(),
-            from: e.from.to_string(),
-            to: e.to.to_string(),
-            cc: String::new(),
-            reply_to: String::new(),
-            subject: e.subject.clone(),
-            date: e.date.format("%Y-%m-%d").to_string(),
-            raw_date: e.date.to_rfc3339(),
-            message_id: e.message_id.clone(),
-            is_read: e.flags.contains(&email::flag::Flag::Seen),
+        .map(|e| {
+            let from = e.from.to_string();
+            let category = classify_inbox_category(&from, &e.subject, &[]);
+            EnvelopeSummary {
+                id: e.id.clone(),
+                from,
+                to: e.to.to_string(),
+                cc: String::new(),
+                reply_to: String::new(),
+                subject: e.subject.clone(),
+                date: e.date.format("%Y-%m-%d").to_string(),
+                raw_date: e.date.to_rfc3339(),
+                message_id: e.message_id.clone(),
+                is_read: e.flags.contains(&email::flag::Flag::Seen),
+                category,
+                ..Default::default()
+            }
         })
         .collect()
 }
@@ -1038,6 +1618,12 @@ async fn handle_get_message<T: BackendContext>(
     let id = email::envelope::Id::from(&single_id);
     match tokio::time::timeout(OP_TIMEOUT, GetMessages::get_messages(imap, folder, &id)).await {
         Ok(Ok(messages)) => {
+            if let Some(msg) = messages.first() {
+                if let (Some(c), Ok(raw_bytes)) = (cache, msg.raw()) {
+                    let raw = String::from_utf8_lossy(raw_bytes);
+                    let _ = c.save_raw_source(folder, uid, &raw);
+                }
+            }
             let body = messages
                 .first()
                 .and_then(|msg| msg.parsed().ok().map(extract_rich_body))
@@ -1067,58 +1653,349 @@ pub fn extract_rich_body(parsed: &mail_parser::Message<'_>) -> String {
     use mail_parser::MimeHeaders as _;
 
     use crate::ui::rich_body::{
-        InlineImageData, MAX_INLINE_IMAGES, MAX_INLINE_IMAGE_BYTES, RichEmailPayload,
-        mime_to_image_format, normalize_cid,
+        AttachmentMeta, InlineImageData, MAX_INLINE_IMAGES, MAX_INLINE_IMAGE_BYTES,
+        RichEmailPayload, mime_to_image_format, normalize_cid,
     };
 
     let text = parsed.body_text(0).map(|t| t.into_owned());
     let html = parsed.body_html(0).map(|h| h.into_owned());
+    let html_lower = html.as_deref().map(|h| h.to_ascii_lowercase());
 
     let mut inline_images = Vec::new();
-    for part in parsed.attachments() {
-        if inline_images.len() >= MAX_INLINE_IMAGES {
-            break;
-        }
-        let Some(ct) = part.content_type() else {
-            continue;
-        };
-        let mime = match ct.subtype() {
-            Some(sub) => format!("{}/{}", ct.ctype(), sub).to_ascii_lowercase(),
-            None => continue,
-        };
-        if mime_to_image_format(&mime).is_none() {
-            continue;
-        }
+    let mut attachments = Vec::new();
+    for (idx, part) in parsed.attachments().enumerate() {
+        let mime = part
+            .content_type()
+            .map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{}", ct.ctype(), sub).to_ascii_lowercase(),
+                None => ct.ctype().to_ascii_lowercase(),
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_string());
         let raw_bytes = part.contents();
-        if raw_bytes.is_empty() || raw_bytes.len() > MAX_INLINE_IMAGE_BYTES {
-            continue;
-        }
-        let cid = part
+        let size_bytes = raw_bytes.len();
+        let is_supported_image = mime_to_image_format(&mime).is_some();
+
+        let cid_opt = part
             .content_id()
             .map(normalize_cid)
-            .filter(|s| !s.is_empty())
-            .or_else(|| part.attachment_name().map(|n| n.to_lowercase()))
-            .unwrap_or_else(|| format!("att-{}", inline_images.len()));
+            .filter(|s| !s.is_empty());
 
-        let b64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
-        inline_images.push(InlineImageData {
-            cid,
-            mime,
-            base64: b64,
-            filename: part.attachment_name().map(|s| s.to_string()),
-        });
-    }
-
-    if html.is_some() || !inline_images.is_empty() {
-        RichEmailPayload {
-            html,
-            text,
-            inline_images,
+        let mut stored_inline = false;
+        if is_supported_image
+            && !raw_bytes.is_empty()
+            && size_bytes <= MAX_INLINE_IMAGE_BYTES
+            && inline_images.len() < MAX_INLINE_IMAGES
+        {
+            let cid = cid_opt
+                .clone()
+                .or_else(|| part.attachment_name().map(|n| n.to_lowercase()))
+                .unwrap_or_else(|| format!("att-{}", inline_images.len()));
+            let b64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+            inline_images.push(InlineImageData {
+                cid,
+                mime: mime.clone(),
+                base64: b64,
+                filename: part.attachment_name().map(|s| s.to_string()),
+            });
+            stored_inline = true;
         }
-        .encode()
-    } else {
-        text.unwrap_or_else(|| "(empty message)".into())
+
+        let is_explicit_attachment = part
+            .content_disposition()
+            .is_some_and(|d| d.is_attachment());
+        let referenced_in_html = cid_opt.as_ref().is_some_and(|cid| {
+            html_lower
+                .as_deref()
+                .is_some_and(|h| h.contains(&format!("cid:{cid}")))
+        });
+
+        // Include every explicit attachment, every non-HTML-referenced part (e.g. inline PDFs or
+        // attached photos), and any oversized inline image that couldn't be embedded inline.
+        let include_in_attachment_list =
+            is_explicit_attachment || !referenced_in_html || (is_supported_image && !stored_inline);
+
+        if include_in_attachment_list {
+            let filename = part
+                .attachment_name()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| default_attachment_filename(idx + 1, &mime));
+            attachments.push(AttachmentMeta {
+                index: idx,
+                filename,
+                mime,
+                size_bytes,
+                content_id: cid_opt,
+            });
+        }
     }
+
+    let auth_results = parsed
+        .header_raw("Authentication-Results")
+        .map(super::gmail_api::parse_authentication_results);
+    let unsubscribe = super::gmail_api::parse_list_unsubscribe(
+        parsed.header_raw("List-Unsubscribe"),
+        parsed.header_raw("List-Unsubscribe-Post"),
+    );
+    let mut calendar_invite = None;
+    for part in parsed.parts.iter() {
+        let is_ics = part
+            .content_type()
+            .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("text") && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("calendar")))
+            || part
+                .attachment_name()
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
+        if is_ics {
+            let txt = String::from_utf8_lossy(part.contents());
+            if let Some(inv) = super::gmail_api::parse_ics_invite(&txt) {
+                calendar_invite = Some(inv);
+                break;
+            }
+        }
+    }
+
+    RichEmailPayload {
+        html,
+        text: text.or_else(|| {
+            if attachments.is_empty() && inline_images.is_empty() {
+                Some("(empty message)".into())
+            } else {
+                None
+            }
+        }),
+        inline_images,
+        attachments,
+        attachments_parsed: true,
+        auth_results,
+        unsubscribe,
+        calendar_invite,
+    }
+    .encode()
+}
+
+fn gmail_api_for_config(config: &Config) -> Option<super::gmail_api::GmailApiClient> {
+    if !config.has_account() {
+        return None;
+    }
+    let tokens = token_store::load_tokens(&config.account.email)?;
+    if tokens.access_token.trim().is_empty() {
+        return None;
+    }
+    Some(super::gmail_api::GmailApiClient::new(tokens.access_token))
+}
+
+async fn handle_archive_or_move(
+    tx: &flume::Sender<BackendEvent>,
+    folder: &str,
+    uid: &str,
+    target_folder: &str,
+    cache: Option<&EmailCache>,
+) {
+    if let Some(c) = cache {
+        let _ = c.save_pending_action(&super::types::PendingAction::Move {
+            uid: uid.to_string(),
+            folder: folder.to_string(),
+            target_folder: target_folder.to_string(),
+        });
+        let _ = c.delete_message(folder, uid);
+    }
+    let _ = tx.send(BackendEvent::Status(format!("Moved to {target_folder}")));
+}
+
+async fn process_due_snoozes_and_scheduled(
+    smtp_backend: &Option<Backend<SmtpContextSync>>,
+    tx: &flume::Sender<BackendEvent>,
+    cache: Option<&EmailCache>,
+) {
+    let Some(c) = cache else {
+        return;
+    };
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let snoozed = c.load_snoozed();
+    let mut snooze_changed = false;
+    for item in snoozed {
+        if item.wake_at_epoch <= now_epoch {
+            let _ = c.delete_snoozed(&item.folder, &item.uid);
+            let _ = tx.send(BackendEvent::SnoozeWoken {
+                folder: item.folder,
+                uid: item.uid,
+            });
+            snooze_changed = true;
+        }
+    }
+    if snooze_changed {
+        let _ = tx.send(BackendEvent::SnoozedLoaded(c.load_snoozed()));
+    }
+
+    let scheduled = c.load_scheduled_sends();
+    let mut sched_changed = false;
+    for item in scheduled {
+        if item.send_at_epoch <= now_epoch {
+            let draft = Draft {
+                from: item.from.clone(),
+                to: item.to.clone(),
+                subject: item.subject.clone(),
+                body: item.body.clone(),
+            };
+            handle_send_or_queue(smtp_backend, tx, &draft, Some(c)).await;
+            let _ = c.delete_scheduled_send(item.id);
+            sched_changed = true;
+        }
+    }
+    if sched_changed {
+        let _ = tx.send(BackendEvent::ScheduledLoaded(c.load_scheduled_sends()));
+    }
+}
+
+fn default_attachment_filename(one_based_index: usize, mime: &str) -> String {
+    let ext = match mime {
+        "application/pdf" => "pdf",
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/html" => "html",
+        "application/zip" => "zip",
+        "application/json" => "json",
+        _ => "bin",
+    };
+    format!("attachment-{one_based_index}.{ext}")
+}
+
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = std::path::Path::new(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let ext = path.extension().and_then(|e| e.to_str());
+    for n in 1..10_000 {
+        let numbered = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let p = dir.join(numbered);
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(filename)
+}
+
+async fn handle_download_attachment<T: BackendContext>(
+    imap: &Backend<T>,
+    tx: &flume::Sender<BackendEvent>,
+    folder: &str,
+    uid: &str,
+    attachment_index: usize,
+    filename: &str,
+    open_after_save: bool,
+) where
+    Backend<T>: GetMessages,
+{
+    use mail_parser::MimeHeaders as _;
+
+    let single_id = SingleId::from(uid.to_string());
+    let id = email::envelope::Id::from(&single_id);
+    let messages = match tokio::time::timeout(OP_TIMEOUT, GetMessages::get_messages(imap, folder, &id)).await {
+        Ok(Ok(msgs)) => msgs,
+        Ok(Err(e)) => {
+            let _ = tx.send(BackendEvent::Error(format!("Attachment download failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            let _ = tx.send(BackendEvent::Error("Attachment download timed out".into()));
+            return;
+        }
+    };
+
+    let Some(msg) = messages.first() else {
+        let _ = tx.send(BackendEvent::Error("Message not found on server".into()));
+        return;
+    };
+    let Ok(parsed) = msg.parsed() else {
+        let _ = tx.send(BackendEvent::Error("Could not parse message for attachment".into()));
+        return;
+    };
+
+    let part = parsed.attachments().nth(attachment_index).or_else(|| {
+        parsed
+            .attachments()
+            .find(|p| p.attachment_name() == Some(filename))
+    });
+    let Some(part) = part else {
+        let _ = tx.send(BackendEvent::Error(format!(
+            "Attachment \"{filename}\" not found in message"
+        )));
+        return;
+    };
+
+    let safe_name = sanitize_attachment_filename(
+        part.attachment_name()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(filename),
+    );
+    let download_dir = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&download_dir);
+    let dest = unique_download_path(&download_dir, &safe_name);
+
+    if let Err(e) = std::fs::write(&dest, part.contents()) {
+        let _ = tx.send(BackendEvent::Error(format!(
+            "Could not save \"{safe_name}\": {e}"
+        )));
+        return;
+    }
+
+    let mut opened = false;
+    if open_after_save {
+        if open::that(&dest).is_ok() {
+            opened = true;
+        }
+    }
+
+    let _ = tx.send(BackendEvent::AttachmentSaved {
+        filename: safe_name,
+        path: dest.to_string_lossy().to_string(),
+        opened,
+    });
 }
 
 async fn handle_set_read(

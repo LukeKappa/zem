@@ -5,7 +5,8 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use super::icons::{IconName, icon};
 use super::keybinds::KeybindAction;
 use super::rich_body::{
-    InlineSpan, RichBlock, RichDocument, RichImageSource, TextAlign, find_case_insensitive_ranges,
+    AttachmentMeta, InlineSpan, RichBlock, RichDocument, RichImageSource, TextAlign,
+    find_case_insensitive_ranges, format_file_size,
 };
 use super::theme::Theme;
 use super::tooltip::Tooltip;
@@ -22,9 +23,12 @@ pub struct EmailViewer {
     was_find_open: bool,
     scroll_handle: ScrollHandle,
     show_remote_images: bool,
+    last_block_external_images: bool,
+    had_body: bool,
     show_raw_text: bool,
+    move_menu_open: bool,
     cached_uid: Option<String>,
-    cached_body_len: usize,
+    cached_body_hash: u64,
     cached_doc: Option<RichDocument>,
 }
 
@@ -70,9 +74,12 @@ impl EmailViewer {
             was_find_open: false,
             scroll_handle: ScrollHandle::new(),
             show_remote_images: true,
+            last_block_external_images: false,
+            had_body: false,
             show_raw_text: false,
+            move_menu_open: false,
             cached_uid: None,
-            cached_body_len: 0,
+            cached_body_hash: 0,
             cached_doc: None,
         }
     }
@@ -161,16 +168,57 @@ impl Render for EmailViewer {
         };
 
         // Re-parse RichDocument only when the selected message or body changes
-        let body_len = raw_body.as_ref().map(|b| b.len()).unwrap_or(0);
+        let body_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            raw_body.as_deref().unwrap_or("").hash(&mut hasher);
+            hasher.finish()
+        };
         let switched_msg = self.cached_uid.as_deref() != Some(env.id.as_str());
-        if switched_msg || self.cached_body_len != body_len {
+        let has_body_now = raw_body.is_some();
+        let block_pref_changed = self.last_block_external_images != ws.block_external_images;
+        if switched_msg || self.cached_body_hash != body_hash {
             self.cached_uid = Some(env.id.clone());
-            self.cached_body_len = body_len;
+            self.cached_body_hash = body_hash;
             self.cached_doc = raw_body.as_deref().map(RichDocument::parse);
-            if switched_msg {
+            if switched_msg || (!self.had_body && has_body_now) {
                 self.scroll_handle.set_offset(point(px(0.), px(0.)));
+                self.show_remote_images = !ws.block_external_images;
+                self.move_menu_open = false;
             }
+            self.had_body = has_body_now;
         }
+        if block_pref_changed {
+            self.last_block_external_images = ws.block_external_images;
+            self.show_remote_images = !ws.block_external_images;
+        }
+
+        let email_folder = ws.selected_email_folder();
+        let email_uid = env.id.clone();
+        let attachments: Vec<AttachmentMeta> = self
+            .cached_doc
+            .as_ref()
+            .map(|d| d.attachments.clone())
+            .unwrap_or_default();
+        let auth_results = self.cached_doc.as_ref().and_then(|d| d.auth_results.clone());
+        let unsubscribe_info = self.cached_doc.as_ref().and_then(|d| d.unsubscribe.clone());
+        let calendar_invite = self.cached_doc.as_ref().and_then(|d| d.calendar_invite.clone());
+        let remote_image_count = self.cached_doc.as_ref().map(|d| d.remote_image_count).unwrap_or(0);
+        let quoted_blocks = self
+            .cached_doc
+            .as_ref()
+            .map(|d| d.quoted_blocks.clone())
+            .unwrap_or_default();
+        let all_folders = ws.folders.clone();
+        let move_menu_open = self.move_menu_open;
+        let show_quoted = ws.show_quoted_reply;
+        let ws_snooze = self.workspace.clone();
+        let ws_spam = self.workspace.clone();
+        let ws_orig = self.workspace.clone();
+        let ws_quote_toggle = self.workspace.clone();
+        let ws_rsvp_yes = self.workspace.clone();
+        let ws_rsvp_maybe = self.workspace.clone();
+        let ws_rsvp_no = self.workspace.clone();
 
         let is_starred = ws.starred_uids.contains(&env.id);
         let is_unread = !env.is_read;
@@ -203,6 +251,7 @@ impl Render for EmailViewer {
             };
             h_flex()
                 .id(id)
+                .debug_selector(move || id.into())
                 .h(px(26.))
                 .px(px(8.))
                 .gap(px(5.))
@@ -290,14 +339,28 @@ impl Render for EmailViewer {
                         .child("(empty message)"),
                 );
             } else {
-                let surface_lum = theme.surface.l;
+                // Keep dark mode dark: only apply a light body_bg canvas when the active theme is light.
+                let light_canvas_bg = if !theme.is_dark {
+                    doc.body_bg.filter(|&c| rgb_luminance(c) > 0.62)
+                } else {
+                    None
+                };
+                let effective_lum = light_canvas_bg
+                    .map(rgb_luminance)
+                    .unwrap_or(theme.surface.l);
+                if let Some(bg_hex) = light_canvas_bg {
+                    body_view = body_view
+                        .p(px(20.))
+                        .rounded(theme.radius_lg)
+                        .bg(rgb(bg_hex));
+                }
                 for (b_idx, block) in doc.blocks.iter().enumerate() {
                     body_view = body_view.child(render_rich_block(
                         block,
                         &format!("b{b_idx}"),
                         &theme,
                         self.show_remote_images,
-                        surface_lum,
+                        effective_lum,
                         if find_open { &find_query } else { "" },
                     ));
                 }
@@ -423,6 +486,7 @@ impl Render for EmailViewer {
                                 .child(
                                     div()
                                         .id("btn-open-browser")
+                                        .debug_selector(|| "btn-open-browser".into())
                                         .w(px(26.))
                                         .h(px(26.))
                                         .flex_shrink_0()
@@ -456,6 +520,7 @@ impl Render for EmailViewer {
                             .child(
                                 div()
                                     .id("btn-viewer-read")
+                                    .debug_selector(|| "btn-viewer-read".into())
                                     .w(px(26.))
                                     .h(px(26.))
                                     .flex_shrink_0()
@@ -499,6 +564,7 @@ impl Render for EmailViewer {
                             .child(
                                 div()
                                     .id("btn-viewer-star")
+                                    .debug_selector(|| "btn-viewer-star".into())
                                     .w(px(26.))
                                     .h(px(26.))
                                     .flex_shrink_0()
@@ -540,21 +606,203 @@ impl Render for EmailViewer {
                                     )),
                             )
                             .child(
-                                action_btn("btn-archive", IconName::Archive, "Archive", false)
+                                div()
+                                    .id("btn-snooze")
+                                    .debug_selector(|| "btn-snooze".into())
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_md)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.surface_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.nav_selected))
+                                    .tooltip(Tooltip::text("Snooze 24h", &theme))
+                                    .on_click(move |_, _, cx| {
+                                        ws_snooze.update(cx, |w, cx| w.snooze_selected(24, cx));
+                                    })
+                                    .child(icon(IconName::Refresh, px(13.), theme.text_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-spam")
+                                    .debug_selector(|| "btn-spam".into())
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_md)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.surface_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.nav_selected))
+                                    .tooltip(Tooltip::with_shortcut("Report Spam", "!", &theme))
+                                    .on_click(move |_, _, cx| {
+                                        ws_spam.update(cx, |w, cx| w.report_spam_selected(cx));
+                                    })
+                                    .child(icon(IconName::ShieldAlert, px(13.), theme.text_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-show-original")
+                                    .debug_selector(|| "btn-show-original".into())
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_md)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.surface_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.nav_selected))
+                                    .tooltip(Tooltip::text("Show original (RFC 5322)", &theme))
+                                    .on_click(move |_, _, cx| {
+                                        ws_orig.update(cx, |w, cx| w.open_show_original(cx));
+                                    })
+                                    .child(icon(IconName::FileText, px(13.), theme.text_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .id("viewer-move-btn")
+                                    .debug_selector(|| "viewer-move-btn".into())
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_md)
+                                    .border_1()
+                                    .border_color(if move_menu_open {
+                                        theme.accent
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if move_menu_open {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.surface_secondary
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(if move_menu_open {
+                                        theme.accent
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .hover(|s| s.bg(theme.nav_selected))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.move_menu_open = !this.move_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child("Move ▾"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-archive")
+                                    .debug_selector(|| "btn-archive".into())
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_md)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.surface_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.nav_selected))
                                     .tooltip(Tooltip::with_shortcut("Archive", archive_sc, &theme))
                                     .on_click(move |_, _, cx| {
                                         ws_archive.update(cx, |w, cx| w.archive_selected(cx));
-                                    }),
+                                    })
+                                    .child(icon(IconName::Archive, px(13.), theme.text_secondary)),
                             )
                             .child(
-                                action_btn("btn-delete", IconName::Trash, "Delete", true)
+                                div()
+                                    .id("btn-delete")
+                                    .debug_selector(|| "btn-delete".into())
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .rounded(theme.radius_md)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.surface_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.nav_selected))
                                     .tooltip(Tooltip::with_shortcut("Delete", delete_sc, &theme))
                                     .on_click(move |_, _, cx| {
                                         ws_delete.update(cx, |w, cx| w.delete_selected(cx));
-                                    }),
+                                    })
+                                    .child(icon(IconName::Trash, px(13.), theme.danger)),
                             ),
                     ),
             )
+            // Inline Move-to-Folder strip
+            .when(move_menu_open, |this| {
+                let mut strip = h_flex()
+                    .id("viewer-move-strip")
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(6.))
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .items_center()
+                    .bg(theme.chrome)
+                    .border_b_1()
+                    .border_color(theme.hairline)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.text_tertiary)
+                            .child("Move to:"),
+                    );
+                for (f_idx, folder) in all_folders
+                    .iter()
+                    .filter(|f| !f.eq_ignore_ascii_case(&email_folder))
+                    .enumerate()
+                {
+                    let target = folder.clone();
+                    let label: SharedString = super::workspace::folder_display_name(folder).into();
+                    let ws_mv = self.workspace.clone();
+                    strip = strip.child(
+                        div()
+                            .id(("viewer-move-target", f_idx))
+                            .debug_selector(move || format!("viewer-move-target-{f_idx}"))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(theme.radius_sm)
+                            .bg(theme.surface_secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(11.))
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.nav_selected))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.move_menu_open = false;
+                                ws_mv.update(cx, |w, cx| w.move_selected_email(&target, cx));
+                            }))
+                            .child(label),
+                    );
+                }
+                this.child(strip)
+            })
             // Inline Find-in-Email bar (Ctrl+F while reading a message)
             .when(find_open, |this| {
                 let count_label: SharedString = if find_query.trim().is_empty() {
@@ -773,6 +1021,381 @@ impl Render for EmailViewer {
                                     ),
                             ),
                     )
+                    // Attachments bar (if any)
+                    .when(!attachments.is_empty(), |this| {
+                        let count = attachments.len();
+                        let header_label: SharedString = if count == 1 {
+                            "1 Attachment".into()
+                        } else {
+                            format!("{count} Attachments").into()
+                        };
+                        let mut cards = h_flex().flex_wrap().gap(px(8.));
+                        for (card_i, att) in attachments.iter().enumerate() {
+                            let ws_open = self.workspace.clone();
+                            let ws_save = self.workspace.clone();
+                            let folder_open = email_folder.clone();
+                            let uid_open = email_uid.clone();
+                            let name_open = att.filename.clone();
+                            let idx_open = att.index;
+                            let folder_save = email_folder.clone();
+                            let uid_save = email_uid.clone();
+                            let name_save = att.filename.clone();
+                            let idx_save = att.index;
+
+                            let att_icon = if att.mime.starts_with("image/") {
+                                IconName::Image
+                            } else if att.mime == "application/pdf"
+                                || att.mime.starts_with("text/")
+                                || att.mime.contains("document")
+                                || att.mime.contains("word")
+                                || att.mime.contains("sheet")
+                            {
+                                IconName::FileText
+                            } else {
+                                IconName::Attach
+                            };
+                            let size_label: SharedString = format_file_size(att.size_bytes).into();
+                            let name_label: SharedString = att.filename.clone().into();
+                            let open_tip = format!("Open {}", att.filename);
+
+                            cards = cards.child(
+                                h_flex()
+                                    .id(("email-attachment-card", card_i))
+                                    .debug_selector(move || format!("email-attachment-card-{card_i}"))
+                                    .max_w(px(280.))
+                                    .h(px(36.))
+                                    .pl(px(10.))
+                                    .pr(px(6.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .rounded(theme.radius_md)
+                                    .bg(theme.surface_secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.nav_hover))
+                                    .tooltip(Tooltip::text(open_tip, &theme))
+                                    .on_click(move |_, _, cx| {
+                                        ws_open.update(cx, |w, cx| {
+                                            w.download_attachment(
+                                                folder_open.clone(),
+                                                uid_open.clone(),
+                                                idx_open,
+                                                name_open.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(icon(att_icon, px(14.), theme.text_secondary))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .truncate()
+                                                    .child(name_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(theme.text_tertiary)
+                                                    .child(size_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("email-attachment-save", card_i))
+                                            .debug_selector(move || format!("email-attachment-save-{card_i}"))
+                                            .w(px(24.))
+                                            .h(px(24.))
+                                            .flex_shrink_0()
+                                            .rounded(theme.radius_sm)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.nav_selected))
+                                            .tooltip(Tooltip::text("Save to Downloads", &theme))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                ws_save.update(cx, |w, cx| {
+                                                    w.download_attachment(
+                                                        folder_save.clone(),
+                                                        uid_save.clone(),
+                                                        idx_save,
+                                                        name_save.clone(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(icon(
+                                                IconName::Download,
+                                                px(13.),
+                                                theme.text_secondary,
+                                            )),
+                                    ),
+                            );
+                        }
+
+                        this.child(
+                            v_flex()
+                                .id("email-attachments-bar")
+                                .w_full()
+                                .gap(px(8.))
+                                .pb(px(14.))
+                                .border_b_1()
+                                .border_color(theme.hairline)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(icon(IconName::Attach, px(13.), theme.text_tertiary))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_secondary)
+                                                .child(header_label),
+                                        ),
+                                )
+                                .child(cards),
+                        )
+                    })
+                    // Authentication-Results / List-Unsubscribe / External Image Block banners
+                    .when_some(auth_results, |this, auth| {
+                        let verified = auth.is_verified();
+                        let summary = format!(
+                            "SPF: {}  ·  DKIM: {}  ·  DMARC: {}",
+                            auth.spf.as_deref().unwrap_or("—"),
+                            auth.dkim.as_deref().unwrap_or("—"),
+                            auth.dmarc.as_deref().unwrap_or("—"),
+                        );
+                        this.child(
+                            h_flex()
+                                .id("auth-results-pill")
+                                .px(px(10.))
+                                .py(px(5.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(theme.radius_md)
+                                .bg(theme.surface_secondary)
+                                .border_1()
+                                .border_color(theme.hairline)
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if verified {
+                                            theme.accent
+                                        } else {
+                                            theme.text_tertiary
+                                        })
+                                        .child(if verified { "Verified sender" } else { "Unverified" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_tertiary)
+                                        .child(summary),
+                                ),
+                        )
+                    })
+                    .when_some(unsubscribe_info, |this, unsub| {
+                        let target_url = unsub.http_url.or(unsub.mailto);
+                        this.when_some(target_url, |this, url| {
+                            this.child(
+                                h_flex()
+                                    .id("unsubscribe-banner")
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .justify_between()
+                                    .items_center()
+                                    .rounded(theme.radius_md)
+                                    .bg(theme.surface_secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_secondary)
+                                            .child(if unsub.one_click_post {
+                                                "Mailing list supports one-click unsubscribe (RFC 8058)"
+                                            } else {
+                                                "This message is from a mailing list"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-unsubscribe")
+                                            .debug_selector(|| "btn-unsubscribe".into())
+                                            .px(px(9.))
+                                            .py(px(3.))
+                                            .rounded(theme.radius_sm)
+                                            .bg(theme.accent_soft)
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent)
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, _| {
+                                                let _ = open::that(&url);
+                                            })
+                                            .child("Unsubscribe"),
+                                    ),
+                            )
+                        })
+                    })
+                    .when(!self.show_remote_images && remote_image_count > 0, |this| {
+                        this.child(
+                            h_flex()
+                                .id("remote-images-blocked-banner")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .justify_between()
+                                .items_center()
+                                .rounded(theme.radius_md)
+                                .bg(theme.surface_secondary)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(format!("{remote_image_count} external image(s) hidden to protect privacy")),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-display-remote-images")
+                                        .debug_selector(|| "btn-display-remote-images".into())
+                                        .px(px(9.))
+                                        .py(px(3.))
+                                        .rounded(theme.radius_sm)
+                                        .bg(theme.accent_soft)
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_remote_images = true;
+                                            cx.notify();
+                                        }))
+                                        .child("Display images"),
+                                ),
+                        )
+                    })
+                    .when_some(calendar_invite, |this, inv| {
+                        let summary = inv.summary.clone();
+                        let when = format!(
+                            "{}{}",
+                            inv.dtstart,
+                            inv.location
+                                .as_deref()
+                                .map(|l| format!(" · {l}"))
+                                .unwrap_or_default()
+                        );
+                        let subj_yes = format!("Accepted: {}", inv.summary);
+                        let subj_maybe = format!("Tentative: {}", inv.summary);
+                        let subj_no = format!("Declined: {}", inv.summary);
+                        let org = inv.organizer.unwrap_or_default();
+                        let org_y = org.clone();
+                        let org_m = org.clone();
+                        let org_n = org;
+                        this.child(
+                            v_flex()
+                                .id("ics-invite-card")
+                                .p(px(12.))
+                                .gap(px(8.))
+                                .rounded(theme.radius_md)
+                                .bg(theme.surface_secondary)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child(format!("Calendar Invite: {summary}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme.text_tertiary)
+                                        .child(when),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .id("ics-accept")
+                                                .debug_selector(|| "ics-accept".into())
+                                                .px(px(10.))
+                                                .py(px(4.))
+                                                .rounded(theme.radius_sm)
+                                                .bg(theme.accent_soft)
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent)
+                                                .cursor_pointer()
+                                                .on_click(move |_, _, cx| {
+                                                    ws_rsvp_yes.update(cx, |w, cx| {
+                                                        w.status_message = format!("RSVP Yes ({subj_yes} -> {org_y})");
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child("Yes"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ics-maybe")
+                                                .debug_selector(|| "ics-maybe".into())
+                                                .px(px(10.))
+                                                .py(px(4.))
+                                                .rounded(theme.radius_sm)
+                                                .bg(theme.surface)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_size(px(11.))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .on_click(move |_, _, cx| {
+                                                    ws_rsvp_maybe.update(cx, |w, cx| {
+                                                        w.status_message = format!("RSVP Maybe ({subj_maybe} -> {org_m})");
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child("Maybe"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ics-decline")
+                                                .debug_selector(|| "ics-decline".into())
+                                                .px(px(10.))
+                                                .py(px(4.))
+                                                .rounded(theme.radius_sm)
+                                                .bg(theme.surface)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_size(px(11.))
+                                                .text_color(theme.danger)
+                                                .cursor_pointer()
+                                                .on_click(move |_, _, cx| {
+                                                    ws_rsvp_no.update(cx, |w, cx| {
+                                                        w.status_message = format!("RSVP No ({subj_no} -> {org_n})");
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child("No"),
+                                        ),
+                                ),
+                        )
+                    })
                     // Message body (constrained to a comfortable reading column)
                     .child(
                         v_flex()
@@ -780,6 +1403,64 @@ impl Render for EmailViewer {
                             .max_w(px(680.))
                             .child(body_view),
                     )
+                    // Collapsible quoted reply chain (`•••`)
+                    .when(!quoted_blocks.is_empty(), |this| {
+                        let count = quoted_blocks.len();
+                        let mut qbox = v_flex().gap(px(6.));
+                        if show_quoted {
+                            for (qi, qb) in quoted_blocks.iter().enumerate() {
+                                if let RichBlock::Quote { text } = qb {
+                                    qbox = qbox.child(
+                                        div()
+                                            .id(("quoted-block", qi))
+                                            .pl(px(10.))
+                                            .border_l_2()
+                                            .border_color(theme.border)
+                                            .text_size(px(12.))
+                                            .text_color(theme.text_tertiary)
+                                            .child(SharedString::from(text.clone())),
+                                    );
+                                }
+                            }
+                        }
+                        this.child(
+                            v_flex()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("btn-toggle-quoted")
+                                        .debug_selector(|| "btn-toggle-quoted".into())
+                                        .w(px(36.))
+                                        .h(px(20.))
+                                        .rounded(theme.radius_sm)
+                                        .bg(theme.surface_secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .text_color(theme.text_secondary)
+                                        .cursor_pointer()
+                                        .tooltip(Tooltip::text(
+                                            if show_quoted {
+                                                "Hide quoted text".to_string()
+                                            } else {
+                                                format!("Show {count} quoted block(s)")
+                                            },
+                                            &theme,
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            ws_quote_toggle.update(cx, |w, cx| {
+                                                w.show_quoted_reply = !w.show_quoted_reply;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child("•••"),
+                                )
+                                .when(show_quoted, |s| s.child(qbox)),
+                        )
+                    })
                     .with_animation(
                         viewer_anim_id,
                         Animation::new(std::time::Duration::from_millis(110))
@@ -798,11 +1479,64 @@ fn rgb_luminance(hex: u32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
+fn rgb_saturation(hex: u32) -> f32 {
+    let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
+    let b = (hex & 0xFF) as f32 / 255.0;
+    r.max(g).max(b) - r.min(g).min(b)
+}
+
+/// Adapt an email card's background & border colors for dark/light themes.
+/// In dark mode, light neutral/pastel backgrounds (`#FFFFFF`, `#F5F5F5`, etc.) and light
+/// neutral borders (`#DADCE0`) invert to theme surfaces while saturated brand colors stay intact.
+pub fn adapt_email_card_colors(
+    bg_color: Option<u32>,
+    border_color: Option<u32>,
+    parent_lum: f32,
+    theme: &Theme,
+) -> (Hsla, f32, Hsla) {
+    let (card_bg, inner_lum): (Hsla, f32) = if let Some(bg_hex) = bg_color {
+        let lum = rgb_luminance(bg_hex);
+        let sat = rgb_saturation(bg_hex);
+        if theme.is_dark && ((lum > 0.55 && sat < 0.25) || lum > 0.78) {
+            (theme.surface_secondary, theme.surface_secondary.l)
+        } else {
+            (rgb(bg_hex).into(), lum)
+        }
+    } else if !theme.is_dark && parent_lum > 0.62 {
+        (transparent_black(), parent_lum)
+    } else {
+        (theme.surface_secondary, theme.surface_secondary.l)
+    };
+
+    let card_border: Hsla = match border_color {
+        Some(c) if theme.is_dark && rgb_luminance(c) > 0.55 && rgb_saturation(c) < 0.25 => {
+            theme.border
+        }
+        Some(c) => rgb(c).into(),
+        None => theme.border,
+    };
+
+    (card_bg, inner_lum, card_border)
+}
+
 /// Choose a legible text color against `bg_lum` (0.0 dark .. 1.0 light).
-/// Applies the email's inline `text_color` only when it has clear contrast against the background.
-fn pick_legible_text_color(email_color: Option<u32>, bg_lum: f32, default_fg: Hsla) -> Hsla {
+/// Inverts dark/medium neutral grays on dark backgrounds while preserving saturated accents.
+pub fn pick_legible_text_color(email_color: Option<u32>, bg_lum: f32, default_fg: Hsla) -> Hsla {
     if let Some(c) = email_color {
         let fg_lum = rgb_luminance(c);
+        let sat = rgb_saturation(c);
+        if bg_lum < 0.35 && sat < 0.15 && fg_lum < 0.55 {
+            if fg_lum < 0.22 {
+                return if default_fg.l < 0.45 {
+                    rgb(0xF0F2F5).into()
+                } else {
+                    default_fg
+                };
+            }
+            let lifted_l = (1.0 - fg_lum).clamp(0.62, 0.85);
+            return hsla(0.0, 0.0, lifted_l, 1.0);
+        }
         if (fg_lum - bg_lum).abs() >= 0.28 {
             return rgb(c).into();
         }
@@ -904,36 +1638,46 @@ fn render_rich_block(
             .text_color(pick_legible_text_color(None, bg_lum, theme.text_tertiary))
             .child(render_plain_with_find(text, theme, find_query))
             .into_any_element(),
-        RichBlock::ListItem { text, spans } => h_flex()
-            .w_full()
-            .gap(px(8.))
-            .pl(px(8.))
-            .items_start()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(pick_legible_text_color(None, bg_lum, theme.accent))
-                    .child("•"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(pick_legible_text_color(None, bg_lum, theme.text_primary))
-                    .child(render_rich_text(
-                        text,
-                        spans,
-                        &format!("li-{id_prefix}"),
-                        theme,
-                        bg_lum,
-                        find_query,
-                    )),
-            )
-            .into_any_element(),
+        RichBlock::ListItem {
+            text,
+            spans,
+            ordered_index,
+        } => {
+            let marker: SharedString = match ordered_index {
+                Some(n) => format!("{n}.").into(),
+                None => "•".into(),
+            };
+            h_flex()
+                .w_full()
+                .gap(px(8.))
+                .pl(px(8.))
+                .items_start()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(pick_legible_text_color(None, bg_lum, theme.accent))
+                        .child(marker),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(pick_legible_text_color(None, bg_lum, theme.text_primary))
+                        .child(render_rich_text(
+                            text,
+                            spans,
+                            &format!("li-{id_prefix}"),
+                            theme,
+                            bg_lum,
+                            find_query,
+                        )),
+                )
+                .into_any_element()
+        }
         RichBlock::CodeBlock { text } => div()
             .p(px(10.))
             .rounded(theme.radius_md)
@@ -952,32 +1696,45 @@ fn render_rich_block(
             bg_color,
             text_color,
             align,
+            border_radius,
         } => {
             let target_url = url.clone();
             if *is_button {
+                let is_light_neutral_btn = bg_color
+                    .is_some_and(|c| rgb_luminance(c) > 0.80 && rgb_saturation(c) < 0.20);
                 let (btn_bg, btn_fg): (Hsla, Hsla) = if let Some(bg_hex) = bg_color {
-                    let b_lum = rgb_luminance(*bg_hex);
-                    let fg = pick_legible_text_color(
-                        *text_color,
-                        b_lum,
-                        if b_lum > 0.55 {
-                            rgb(0x1F2328).into()
-                        } else {
-                            rgb(0xFFFFFF).into()
-                        },
-                    );
-                    (rgb(*bg_hex).into(), fg)
+                    if theme.is_dark && is_light_neutral_btn {
+                        (
+                            theme.surface_secondary,
+                            pick_legible_text_color(*text_color, theme.surface_secondary.l, theme.text_primary),
+                        )
+                    } else {
+                        let b_lum = rgb_luminance(*bg_hex);
+                        let fg = pick_legible_text_color(
+                            *text_color,
+                            b_lum,
+                            if b_lum > 0.55 {
+                                rgb(0x1F2328).into()
+                            } else {
+                                rgb(0xFFFFFF).into()
+                            },
+                        );
+                        (rgb(*bg_hex).into(), fg)
+                    }
                 } else {
                     (theme.accent, theme.accent_foreground)
                 };
-                let is_light_btn = bg_color.is_some_and(|c| rgb_luminance(c) > 0.85);
+                let is_light_btn = is_light_neutral_btn || bg_color.is_some_and(|c| rgb_luminance(c) > 0.85);
+                let btn_radius = border_radius
+                    .map(|r| px(r.clamp(0.0, 999.0)))
+                    .unwrap_or(theme.radius_md);
                 let mut btn = h_flex()
                     .id(SharedString::from(format!("rich-link-{id_prefix}")))
                     .h(px(32.))
                     .px(px(14.))
                     .gap(px(6.))
                     .items_center()
-                    .rounded(theme.radius_md)
+                    .rounded(btn_radius)
                     .bg(btn_bg)
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.9))
@@ -1119,38 +1876,40 @@ fn render_rich_block(
                 }
             }
         }
-        RichBlock::Row { cells } => {
+        RichBlock::Row { cells, align } => {
             let is_compact_media_cell = |cell_blocks: &[RichBlock]| -> bool {
                 cell_blocks.len() == 1
                     && match &cell_blocks[0] {
-                        RichBlock::Image {
-                            width: Some(w), ..
-                        } => *w <= 140.0,
+                        RichBlock::Image { width, height, .. } => {
+                            width.map_or(true, |w| w <= 160.0)
+                                && height.map_or(true, |h| h <= 140.0)
+                        }
                         RichBlock::Paragraph { text, .. } => text.chars().count() <= 4,
                         _ => false,
                     }
             };
             let all_compact = cells.iter().all(|c| is_compact_media_cell(c));
-            let all_centered = cells.iter().all(|c| {
-                c.first().is_some_and(|b| {
-                    matches!(
-                        b,
-                        RichBlock::Image {
-                            align: TextAlign::Center,
-                            ..
-                        } | RichBlock::Paragraph {
-                            align: TextAlign::Center,
-                            ..
-                        } | RichBlock::Link {
-                            align: TextAlign::Center,
-                            ..
-                        } | RichBlock::Heading {
-                            align: TextAlign::Center,
-                            ..
-                        }
-                    )
-                })
-            });
+            let all_centered = *align == TextAlign::Center
+                || cells.iter().all(|c| {
+                    c.first().is_some_and(|b| {
+                        matches!(
+                            b,
+                            RichBlock::Image {
+                                align: TextAlign::Center,
+                                ..
+                            } | RichBlock::Paragraph {
+                                align: TextAlign::Center,
+                                ..
+                            } | RichBlock::Link {
+                                align: TextAlign::Center,
+                                ..
+                            } | RichBlock::Heading {
+                                align: TextAlign::Center,
+                                ..
+                            }
+                        )
+                    })
+                });
             let has_multiline_text = cells.iter().any(|c| {
                 c.len() > 1
                     || c.iter().any(|b| match b {
@@ -1161,13 +1920,15 @@ fn render_rich_block(
                         _ => false,
                     })
             });
-            let mut row = if all_compact && all_centered {
+            let tight_center_row = all_centered && !has_multiline_text;
+            let mut row = if tight_center_row {
                 h_flex()
                     .w_full()
+                    .flex_wrap()
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .gap(px(20.))
+                    .gap(px(if all_compact { 14. } else { 8. }))
             } else if has_multiline_text {
                 h_flex()
                     .w_full()
@@ -1183,12 +1944,42 @@ fn render_rich_block(
             };
             for (c_idx, cell_blocks) in cells.iter().enumerate() {
                 let is_narrow_cell = is_compact_media_cell(cell_blocks);
-                let mut col = if is_narrow_cell {
+                let mut col = if tight_center_row {
+                    v_flex().flex_shrink_0().whitespace_nowrap().gap(px(4.))
+                } else if is_narrow_cell {
                     v_flex().flex_shrink_0().gap(px(4.))
                 } else {
                     v_flex().flex_1().min_w_0().gap(px(4.))
                 };
                 for (i_idx, inner) in cell_blocks.iter().enumerate() {
+                    if tight_center_row {
+                        if let RichBlock::Paragraph {
+                            text,
+                            spans,
+                            text_color,
+                            ..
+                        } = inner
+                        {
+                            let fg =
+                                pick_legible_text_color(*text_color, bg_lum, theme.text_primary);
+                            col = col.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(13.))
+                                    .line_height(px(20.))
+                                    .text_color(fg)
+                                    .child(render_rich_text(
+                                        text,
+                                        spans,
+                                        &format!("p-{id_prefix}-r{c_idx}-{i_idx}"),
+                                        theme,
+                                        bg_lum,
+                                        find_query,
+                                    )),
+                            );
+                            continue;
+                        }
+                    }
                     col = col.child(render_rich_block(
                         inner,
                         &format!("{id_prefix}-r{c_idx}-{i_idx}"),
@@ -1208,19 +1999,13 @@ fn render_rich_block(
             border_color,
             radius,
         } => {
-            let (card_bg, inner_lum): (Hsla, f32) = if let Some(bg_hex) = bg_color {
-                (rgb(*bg_hex).into(), rgb_luminance(*bg_hex))
-            } else {
-                (theme.surface_secondary, theme.surface_secondary.l)
-            };
-            let card_border: Hsla = border_color
-                .map(|c| rgb(c).into())
-                .unwrap_or(theme.border);
+            let (card_bg, inner_lum, card_border) =
+                adapt_email_card_colors(*bg_color, *border_color, bg_lum, theme);
 
             let is_compact_badge = children.len() == 1
                 && matches!(
                     &children[0],
-                    RichBlock::Row { cells }
+                    RichBlock::Row { cells, .. }
                         if cells.len() == 2
                             && cells[0].len() == 1
                             && matches!(cells[0][0], RichBlock::Image { width: Some(w), .. } if w <= 24.0)

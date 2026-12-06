@@ -46,6 +46,7 @@ impl Render for ActivityRail {
 
             let mut btn = div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .relative()
                 .w(px(32.))
                 .h(px(32.))

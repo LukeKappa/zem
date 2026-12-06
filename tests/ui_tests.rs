@@ -136,6 +136,7 @@ fn rich_email_html_and_cid_parsing() {
             base64: tiny_png_b64.into(),
             filename: Some("logo.png".into()),
         }],
+        ..Default::default()
     };
 
     let encoded = payload.encode();
@@ -159,6 +160,7 @@ fn rich_email_html_and_cid_parsing() {
         ),
         text: None,
         inline_images: vec![],
+        ..Default::default()
     };
     let google_doc = RichDocument::parse(&google_html.encode());
     assert!(!google_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text, .. } if text.contains(".awl") || text.contains(".abml"))));
@@ -179,6 +181,7 @@ fn rich_email_html_and_cid_parsing() {
         ),
         text: None,
         inline_images: vec![],
+        ..Default::default()
     };
     let indeed_doc = RichDocument::parse(&indeed_html.encode());
     assert!(!indeed_doc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph { text, .. } if text.contains("Preheader") || text.contains("shy"))));
@@ -208,6 +211,7 @@ fn rich_email_html_and_cid_parsing() {
         ),
         text: None,
         inline_images: vec![],
+        ..Default::default()
     };
     let layout_doc = RichDocument::parse(&layout_html.encode());
     assert!(layout_doc.blocks.iter().any(|b| matches!(
@@ -217,7 +221,7 @@ fn rich_email_html_and_cid_parsing() {
             border_color: Some(0xD4D2D0),
             children,
             ..
-        } if matches!(children.first(), Some(RichBlock::Row { cells }) if cells.len() == 2)
+        } if matches!(children.first(), Some(RichBlock::Row { cells, .. }) if cells.len() == 2)
     )));
 
     // Regression: Google Play-style <table align="center">, inline links in sentences, and fake bullet table rows
@@ -231,6 +235,7 @@ fn rich_email_html_and_cid_parsing() {
         ),
         text: None,
         inline_images: vec![],
+        ..Default::default()
     };
     let gplay_doc = RichDocument::parse(&gplay_html.encode());
     assert!(gplay_doc.blocks.iter().any(|b| matches!(
@@ -241,7 +246,7 @@ fn rich_email_html_and_cid_parsing() {
     )));
     assert!(gplay_doc.blocks.iter().any(|b| matches!(
         b,
-        RichBlock::ListItem { text, spans }
+        RichBlock::ListItem { text, spans, .. }
             if text == "Applicable Terms: Provided by Google Play services)."
                 && spans.iter().any(|s| s.bold && &text[s.start..s.end] == "Applicable Terms:")
                 && spans.iter().any(|s| s.link_url.as_deref() == Some("https://play.google.com") && &text[s.start..s.end] == "Google Play services")
@@ -350,6 +355,7 @@ fn twitch_live_notification_layout_parsing() {
         ),
         text: None,
         inline_images: vec![],
+        ..Default::default()
     };
 
     let doc = RichDocument::parse(&twitch_html.encode());
@@ -360,13 +366,13 @@ fn twitch_live_notification_layout_parsing() {
     // Header #F0F0FF card: left-aligned logo + right-aligned My Account
     let header_card = doc.blocks.iter().find_map(|b| match b {
         RichBlock::Card { bg_color: Some(0xF0F0FF), children, .. }
-            if matches!(children.first(), Some(RichBlock::Row { cells }) if cells.len() == 2 && matches!(cells[0].first(), Some(RichBlock::Image { align: TextAlign::Left, .. }))) =>
+            if matches!(children.first(), Some(RichBlock::Row { cells, .. }) if cells.len() == 2 && matches!(cells[0].first(), Some(RichBlock::Image { align: TextAlign::Left, .. }))) =>
         {
             Some(children)
         }
         _ => None,
     }).expect("expected header #F0F0FF card with left-aligned logo");
-    if let RichBlock::Row { cells } = &header_card[0] {
+    if let RichBlock::Row { cells, .. } = &header_card[0] {
         assert!(matches!(cells[1].first(), Some(RichBlock::Paragraph { align: TextAlign::Right, .. })));
     }
 
@@ -375,7 +381,7 @@ fn twitch_live_notification_layout_parsing() {
         RichBlock::Card { bg_color: Some(0xF0F0FF), radius, children, .. } if (*radius - 16.0).abs() < 0.1 => Some(children),
         _ => None,
     }).expect("expected #F0F0FF streamer card with radius 16");
-    let RichBlock::Row { cells: streamer_cells } = &streamer_card[0] else {
+    let RichBlock::Row { cells: streamer_cells, .. } = &streamer_card[0] else {
         panic!("expected Row inside streamer card");
     };
     assert_eq!(streamer_cells.len(), 2);
@@ -422,7 +428,7 @@ fn twitch_live_notification_layout_parsing() {
     // Social bar #F0F0FF card with 3 centered 34px icons
     assert!(doc.blocks.iter().any(|b| match b {
         RichBlock::Card { bg_color: Some(0xF0F0FF), children, .. } => {
-            matches!(children.first(), Some(RichBlock::Row { cells }) if cells.len() == 3 && cells.iter().all(|c| matches!(c.first(), Some(RichBlock::Image { width: Some(w), align: TextAlign::Center, .. }) if (*w - 34.0).abs() < 0.1)))
+            matches!(children.first(), Some(RichBlock::Row { cells, .. }) if cells.len() == 3 && cells.iter().all(|c| matches!(c.first(), Some(RichBlock::Image { width: Some(w), align: TextAlign::Center, .. }) if (*w - 34.0).abs() < 0.1)))
         }
         _ => false,
     }));
@@ -498,6 +504,7 @@ fn indeed_job_match_layout_parsing() {
         ),
         text: None,
         inline_images: vec![],
+        ..Default::default()
     };
 
     let doc = RichDocument::parse(&indeed_html.encode());
@@ -529,7 +536,7 @@ fn indeed_job_match_layout_parsing() {
 
     // Profile row with 24px icons + nested #fdefe9 warning badge Card must remain a 3-cell Row
     assert!(doc.blocks.iter().any(|b| match b {
-        RichBlock::Row { cells } if cells.len() == 3 => {
+        RichBlock::Row { cells, .. } if cells.len() == 3 => {
             cells[1].iter().any(|inner| matches!(inner, RichBlock::Card { bg_color: Some(0xFDEFE9), .. }))
         }
         _ => false,
@@ -609,6 +616,7 @@ fn forward_body_decodes_rich_html_payload() {
         html: Some("<p>Hello <b>Luke</b>, check <a href=\"https://example.com\">this</a>.</p>".into()),
         text: Some("Hello Luke, check this.".into()),
         inline_images: vec![],
+        ..Default::default()
     };
     let fwd = format_forward_body(
         "Alice <alice@example.com>",
@@ -750,6 +758,7 @@ fn in_email_search_ranges_and_span_merge() {
         html: Some("<p>Hello <b>Twitch</b>!</p><p>Watch twitch now</p>".into()),
         text: None,
         inline_images: vec![],
+        ..Default::default()
     };
     let doc = RichDocument::parse(&payload.encode());
     assert_eq!(doc.count_matches("twitch"), 2);
@@ -841,6 +850,7 @@ fn mjml_reddit_font_size_zero_wrapper_and_fallback_parsing() {
         html: Some(html.into()),
         text: Some("Here is your one-click Reddit login link: https://www.reddit.com/login/token".into()),
         inline_images: vec![],
+        ..Default::default()
     };
     let doc = RichDocument::parse(&payload.encode());
 
@@ -880,6 +890,7 @@ fn mjml_reddit_font_size_zero_wrapper_and_fallback_parsing() {
         html: Some("<html><body><div style=\"display:none\">only hidden</div></body></html>".into()),
         text: Some("Fallback readable text".into()),
         inline_images: vec![],
+        ..Default::default()
     };
     let fallback_doc = RichDocument::parse(&empty_html_payload.encode());
     assert!(
@@ -909,6 +920,7 @@ fn envelope_matches_query_and_palette_searches_emails() {
         raw_date: "2026-12-03T10:00:00Z".into(),
         message_id: "<e1@github.com>".into(),
         is_read: false,
+        ..Default::default()
     };
 
     assert!(Workspace::envelope_matches_query(&env, None, "github pages"));
@@ -937,6 +949,7 @@ fn envelope_matches_query_and_palette_searches_emails() {
         },
         smtp: None,
         oauth: None,
+        preferences: Default::default(),
     };
     let mut ws = Workspace::new(cfg, &service);
     ws.persist_config = false;
@@ -956,4 +969,260 @@ fn envelope_matches_query_and_palette_searches_emails() {
         "Ctrl+K palette should include Search all mail entry"
     );
 }
+
+#[test]
+fn extract_rich_body_extracts_attachments_and_skips_cid_inline_images() {
+    use zem::backend::worker::{extract_rich_body, sanitize_attachment_filename};
+    use zem::ui::rich_body::{RichDocument, RichEmailPayload, format_file_size};
+
+    let tiny_png_b64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let raw_mime = format!(
+        concat!(
+            "From: Alice <alice@example.com>\r\n",
+            "To: Luke <luke@example.com>\r\n",
+            "Subject: Starred docs\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"MIX\"\r\n\r\n",
+            "--MIX\r\n",
+            "Content-Type: multipart/related; boundary=\"REL\"\r\n\r\n",
+            "--REL\r\n",
+            "Content-Type: text/html; charset=\"utf-8\"\r\n\r\n",
+            "<p>See attached files.</p><img src=\"cid:logo@zem\">\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png; name=\"logo.png\"\r\n",
+            "Content-ID: <logo@zem>\r\n",
+            "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "{png}\r\n",
+            "--REL--\r\n",
+            "--MIX\r\n",
+            "Content-Type: application/pdf; name=\"invoice.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQKJSB0ZXN0\r\n",
+            "--MIX\r\n",
+            "Content-Type: application/pdf; name=\"boarding-pass.pdf\"\r\n",
+            "Content-Disposition: inline; filename=\"boarding-pass.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQKaW5saW5l\r\n",
+            "--MIX\r\n",
+            "Content-Type: image/png; name=\"receipt.png\"\r\n",
+            "Content-Disposition: attachment; filename=\"receipt.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "{png}\r\n",
+            "--MIX--\r\n"
+        ),
+        png = tiny_png_b64
+    );
+
+    let parsed = mail_parser::MessageParser::default()
+        .parse(raw_mime.as_bytes())
+        .expect("parse MIME");
+    let encoded = extract_rich_body(&parsed);
+    let payload = RichEmailPayload::decode(&encoded).expect("decode RichEmailPayload");
+    assert!(payload.attachments_parsed);
+    assert_eq!(payload.inline_images.len(), 2); // logo.png + receipt.png
+    assert_eq!(payload.attachments.len(), 3); // invoice.pdf, boarding-pass.pdf, receipt.png (NOT logo.png)
+
+    let names: Vec<&str> = payload
+        .attachments
+        .iter()
+        .map(|a| a.filename.as_str())
+        .collect();
+    assert_eq!(names, vec!["invoice.pdf", "boarding-pass.pdf", "receipt.png"]);
+    assert_eq!(payload.attachments[0].mime, "application/pdf");
+    assert!(payload.attachments[0].size_bytes > 0);
+
+    let doc = RichDocument::parse(&encoded);
+    assert_eq!(doc.attachments.len(), 3);
+    assert_eq!(doc.attachments[0].filename, "invoice.pdf");
+
+    assert_eq!(format_file_size(512), "512 B");
+    assert_eq!(format_file_size(2048), "2.0 KB");
+    assert_eq!(format_file_size(3 * 1024 * 1024), "3.0 MB");
+    assert_eq!(
+        sanitize_attachment_filename("../../evil:file?.pdf"),
+        "evil_file_.pdf"
+    );
+}
+
+#[test]
+fn google_security_alert_inline_anchors_logo_divider_and_ordered_lists() {
+    use zem::ui::rich_body::{RichBlock, RichDocument, RichEmailPayload};
+
+    let html = r##"
+      <body bgcolor="#FFFFFF">
+        <div style="background-color:#F5F5F5;padding:16px">
+          <table><tr>
+            <td><img height="20" src="https://www.gstatic.com/accountalerts/email/Icon_recovery_x2_20_20.png"></td>
+            <td><span>This is a copy of a security alert sent to <a>luke3esterhuizen@gmail.com</a>. <a>luke.s.esterhuizen@gmail.com</a> is the recovery email for this account.</span></td>
+          </tr></table>
+        </div>
+        <div style="border:1px solid #dadce0;border-radius:8px;padding:40px" align="center">
+          <img src="https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png" width="74" height="24" aria-hidden="true" alt="Google">
+          <div style="border-bottom: thin solid #dadce0; padding-bottom: 24px;">
+            <div style="font-size:24px">A new sign-in on 2201123G</div>
+          </div>
+          <a href="https://accounts.google.com/alert" style="display:inline-block;padding:12px 24px;background-color:#0b57d0;color:#ffffff;border-radius:9999px">Check activity</a>
+        </div>
+        <ol><li>First step</li><li>Second step</li></ol>
+      </body>
+    "##;
+
+    let payload = RichEmailPayload {
+        html: Some(html.into()),
+        text: None,
+        ..Default::default()
+    };
+    let doc = RichDocument::parse(&payload.encode());
+
+    assert_eq!(doc.body_bg, Some(0xFFFFFF));
+
+    let flat = {
+        fn collect(blocks: &[RichBlock], out: &mut Vec<RichBlock>) {
+            for b in blocks {
+                out.push(b.clone());
+                match b {
+                    RichBlock::Card { children, .. } => collect(children, out),
+                    RichBlock::Row { cells, .. } => {
+                        for c in cells {
+                            collect(c, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut v = Vec::new();
+        collect(&doc.blocks, &mut v);
+        v
+    };
+
+    assert!(
+        flat.iter().any(|b| matches!(b, RichBlock::Paragraph { text, .. } if text.contains("sent to luke3esterhuizen@gmail.com. luke.s.esterhuizen@gmail.com is the recovery email"))),
+        "Inline <a> without href must stay in-order inside its sentence"
+    );
+    assert!(
+        flat.iter().any(|b| matches!(b, RichBlock::Image { alt, .. } if alt == "Google")),
+        "aria-hidden=true <img> logo must not be stripped"
+    );
+    assert!(
+        flat.iter().any(|b| matches!(b, RichBlock::Heading { text, .. } if text.contains("A new sign-in"))),
+        "24px div should promote to Heading"
+    );
+    assert!(
+        flat.iter().any(|b| matches!(b, RichBlock::Divider)),
+        "border-bottom: thin solid #dadce0 must emit Divider"
+    );
+    assert!(
+        flat.iter().any(|b| matches!(b, RichBlock::Link { label, is_button: true, border_radius: Some(r), .. } if label == "Check activity" && *r >= 9000.0)),
+        "Pill CTA button should preserve border-radius: 9999px"
+    );
+    assert!(
+        flat.iter().any(|b| matches!(b, RichBlock::ListItem { text, ordered_index: Some(1), .. } if text == "First step")),
+        "<ol><li>First step</li></ol> should have ordered_index Some(1)"
+    );
+    assert!(
+        flat.iter().any(|b| matches!(b, RichBlock::ListItem { text, ordered_index: Some(2), .. } if text == "Second step")),
+        "<ol><li>Second step</li></ol> should have ordered_index Some(2)"
+    );
+}
+
+#[test]
+fn consecutive_social_icons_and_five_column_icon_table_group_into_row() {
+    use zem::ui::rich_body::{RichBlock, RichDocument, RichEmailPayload, TextAlign};
+
+    let html = r##"
+      <div align="center">
+        <a href="https://facebook.com"><img src="https://cdn.example.com/fb.png" width="32" height="32"></a>
+        <a href="https://instagram.com"><img src="https://cdn.example.com/ig.png" width="32" height="32"></a>
+        <a href="https://x.com"><img src="https://cdn.example.com/x.png" width="32" height="32"></a>
+        <a href="https://bsky.app"><img src="https://cdn.example.com/bs.png" width="32" height="32"></a>
+        <a href="https://youtube.com"><img src="https://cdn.example.com/yt.png" width="32" height="32"></a>
+      </div>
+      <table><tr>
+        <td><img src="https://cdn.example.com/1.png" width="28" height="28"></td>
+        <td><img src="https://cdn.example.com/2.png" width="28" height="28"></td>
+        <td><img src="https://cdn.example.com/3.png" width="28" height="28"></td>
+        <td><img src="https://cdn.example.com/4.png" width="28" height="28"></td>
+        <td><img src="https://cdn.example.com/5.png" width="28" height="28"></td>
+      </tr></table>
+      <img src="https://cdn.example.com/banner1.png" width="600" height="200">
+      <img src="https://cdn.example.com/banner2.png" width="600" height="200">
+    "##;
+
+    let payload = RichEmailPayload {
+        html: Some(html.into()),
+        text: None,
+        ..Default::default()
+    };
+    let doc = RichDocument::parse(&payload.encode());
+
+    assert!(
+        matches!(
+            &doc.blocks[0],
+            RichBlock::Row {
+                cells,
+                align: TextAlign::Center
+            } if cells.len() == 5
+        ),
+        "Expected 5 consecutive social icons to group into a centered Row, got: {:?}",
+        doc.blocks.get(0)
+    );
+    assert!(
+        matches!(&doc.blocks[1], RichBlock::Row { cells, .. } if cells.len() == 5),
+        "Expected 5-column icon table to stay a single Row, got: {:?}",
+        doc.blocks.get(1)
+    );
+    assert!(
+        matches!(&doc.blocks[2], RichBlock::Image { .. })
+            && matches!(&doc.blocks[3], RichBlock::Image { .. }),
+        "Large banner images should remain stacked vertically"
+    );
+}
+
+#[test]
+fn dark_mode_inverts_light_email_cards_and_dark_text_while_preserving_brand_accents() {
+    use zem::ui::email_viewer::{adapt_email_card_colors, pick_legible_text_color};
+    use zem::ui::theme::{Theme, ThemePreset};
+
+    let dark = Theme::from_preset(ThemePreset::Obsidian);
+    let light = Theme::from_preset(ThemePreset::DefaultLight);
+
+    // 1. Dark mode: white/light-gray cards & light borders invert to dark surfaces
+    let (bg_white, lum_white, border_light) =
+        adapt_email_card_colors(Some(0xFFFFFF), Some(0xDADCE0), dark.surface.l, &dark);
+    assert!(lum_white < 0.25, "Expected white card to invert in dark mode, got lum={lum_white}");
+    assert_eq!(bg_white, dark.surface_secondary);
+    assert_eq!(border_light, dark.border);
+
+    let (bg_gray, lum_gray, _) =
+        adapt_email_card_colors(Some(0xF5F5F5), None, dark.surface.l, &dark);
+    assert!(lum_gray < 0.25);
+    assert_eq!(bg_gray, dark.surface_secondary);
+
+    // Saturated brand card background stays intact
+    let (bg_brand, _, _) =
+        adapt_email_card_colors(Some(0x0B57D0), None, dark.surface.l, &dark);
+    assert_eq!(bg_brand, gpui::rgb(0x0B57D0).into());
+
+    // 2. Dark & medium gray text on dark surface lifts to legible light text
+    let lifted_black = pick_legible_text_color(Some(0x000000), dark.surface.l, dark.text_primary);
+    assert!(lifted_black.l > 0.70, "Expected black text to lift on dark surface, got l={}", lifted_black.l);
+
+    let lifted_gray = pick_legible_text_color(Some(0x5F6368), dark.surface.l, dark.text_primary);
+    assert!(lifted_gray.l > 0.55, "Expected #5F6368 text to lift on dark surface, got l={}", lifted_gray.l);
+
+    // Saturated blue link stays blue on dark surface
+    let link_blue = pick_legible_text_color(Some(0x4285F4), dark.surface.l, dark.accent);
+    assert!(link_blue.s > 0.4, "Expected saturated blue link to keep its color");
+
+    // 3. Light mode preserves white/light-gray cards natively
+    let (_, light_lum, _) =
+        adapt_email_card_colors(Some(0xFFFFFF), Some(0xDADCE0), 0.99, &light);
+    assert!(light_lum > 0.95);
+}
+
+
 

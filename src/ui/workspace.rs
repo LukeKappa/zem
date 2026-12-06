@@ -3,11 +3,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use gpui::Context;
 
 use crate::auth::{AuthEvent, AuthService};
+use crate::backend::types::{
+    ComposeDraft, DisplayDensity, EmailTemplate, InboxCategory, InboxLayout, LocalFilter,
+    NudgeItem, ReadingPaneMode, ScheduledEmail, SnoozedItem, StarType, UserLabel,
+    VacationSettings,
+};
 use crate::backend::worker::ENVELOPE_PAGE_SIZE;
 use crate::backend::{BackendCommand, BackendEvent, BackendService, EnvelopeSummary};
 use crate::config::Config;
 
 use super::keybinds::{KeybindAction, KeybindConfig};
+use super::rich_body::{compose_text_to_html, compute_nudges};
 use super::theme::{Theme, ThemePreset, ThemesFile, sync_gpui_component_theme};
 
 /// Maximum number of full message bodies kept in RAM simultaneously (older ones remain in SQLite).
@@ -20,6 +26,8 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 pub enum ActiveRoute {
     Mail,
     Starred,
+    Snoozed,
+    Scheduled,
     Settings,
 }
 
@@ -39,8 +47,44 @@ pub enum ActiveInput {
     FindInEmail,
     CommandPalette,
     ComposeTo,
+    ComposeCc,
+    ComposeBcc,
     ComposeSubject,
     ComposeBody,
+}
+
+/// Undoable action held in the bottom-left Undo toast.
+#[derive(Clone, Debug)]
+pub enum UndoActionKind {
+    SendEmail {
+        from: String,
+        to: String,
+        cc: String,
+        bcc: String,
+        subject: String,
+        body: String,
+        plain_text: bool,
+        in_reply_to: Option<String>,
+        references: Option<String>,
+        attachments: Vec<String>,
+        send_at_epoch: u64,
+    },
+    Archive {
+        folder: String,
+        envelope: EnvelopeSummary,
+    },
+    Delete {
+        folder: String,
+        envelope: EnvelopeSummary,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingUndoToast {
+    pub id: u64,
+    pub message: String,
+    pub action: UndoActionKind,
+    pub is_send_hold: bool,
 }
 
 /// State of the Compose / Reply / Forward sheet.
@@ -50,8 +94,18 @@ pub struct ComposeState {
     pub session_id: u64,
     pub mode_title: String,
     pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub show_cc_bcc: bool,
     pub subject: String,
     pub body: String,
+    pub plain_text_mode: bool,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub reply_all_orig_to: Option<String>,
+    pub reply_all_orig_cc: Option<String>,
+    pub attachments: Vec<std::path::PathBuf>,
+    pub draft_id: Option<i64>,
     pub error: Option<String>,
 }
 
@@ -133,6 +187,32 @@ pub struct Workspace {
     pub command_palette_open: bool,
     pub command_palette_query: String,
     pub command_palette_index: usize,
+    pub shortcuts_modal_open: bool,
+    pub show_original_open: bool,
+    pub show_original_raw: Option<String>,
+    pub show_quoted_reply: bool,
+
+    // Gmail Parity Preferences & State
+    pub inbox_layout: InboxLayout,
+    pub active_category_tab: InboxCategory,
+    pub display_density: DisplayDensity,
+    pub reading_pane_mode: ReadingPaneMode,
+    pub conversation_view: bool,
+    pub block_external_images: bool,
+    pub undo_send_secs: u64,
+    pub undo_counter: u64,
+    pub pending_undo: Option<PendingUndoToast>,
+    pub selected_uids: HashSet<String>,
+    pub enabled_stars: Vec<StarType>,
+    pub user_labels: Vec<UserLabel>,
+    pub snoozed: Vec<SnoozedItem>,
+    pub scheduled_sends: Vec<ScheduledEmail>,
+    pub templates: Vec<EmailTemplate>,
+    pub compose_drafts: Vec<ComposeDraft>,
+    pub local_filters: Vec<LocalFilter>,
+    pub signature: String,
+    pub vacation: VacationSettings,
+    pub nudges: Vec<NudgeItem>,
 }
 
 impl Workspace {
@@ -142,6 +222,7 @@ impl Workspace {
         let theme = themes_file.resolve_active();
         let keybinds = KeybindConfig::load();
 
+        let prefs = config.preferences.clone();
         let mut ws = Self {
             config,
             persist_config: true,
@@ -207,6 +288,36 @@ impl Workspace {
             command_palette_open: false,
             command_palette_query: String::new(),
             command_palette_index: 0,
+            shortcuts_modal_open: false,
+            show_original_open: false,
+            show_original_raw: None,
+            show_quoted_reply: false,
+
+            inbox_layout: prefs.inbox_layout,
+            active_category_tab: InboxCategory::Primary,
+            display_density: prefs.display_density,
+            reading_pane_mode: prefs.reading_pane_mode,
+            conversation_view: prefs.conversation_view,
+            block_external_images: prefs.block_external_images,
+            undo_send_secs: prefs.undo_send_secs,
+            undo_counter: 0,
+            pending_undo: None,
+            selected_uids: HashSet::new(),
+            enabled_stars: vec![
+                StarType::YellowStar,
+                StarType::BlueStar,
+                StarType::RedBang,
+                StarType::GreenCheck,
+            ],
+            user_labels: Vec::new(),
+            snoozed: Vec::new(),
+            scheduled_sends: Vec::new(),
+            templates: Vec::new(),
+            compose_drafts: Vec::new(),
+            local_filters: Vec::new(),
+            signature: prefs.signature,
+            vacation: prefs.vacation,
+            nudges: Vec::new(),
         };
 
         ws.seed_demo_data();
@@ -226,6 +337,14 @@ impl Workspace {
                 raw_date: "2026-11-20T10:24:00Z".into(),
                 message_id: "<demo-1@fluxstudio.dev>".into(),
                 is_read: false,
+                thread_id: "thr-1".into(),
+                labels: vec!["Design".into(), "INBOX".into()],
+                star_type: Some(crate::backend::types::StarType::YellowStar),
+                is_important: true,
+                has_attachment: true,
+                category: crate::backend::types::InboxCategory::Primary,
+                snippet: "Here is the updated Obsidian palette and component spec.".into(),
+                ..Default::default()
             },
             EnvelopeSummary {
                 id: "demo-2".into(),
@@ -238,6 +357,11 @@ impl Workspace {
                 raw_date: "2026-11-20T09:51:00Z".into(),
                 message_id: "<demo-2@github.com>".into(),
                 is_read: false,
+                thread_id: "thr-2".into(),
+                labels: vec!["Engineering".into(), "INBOX".into()],
+                category: crate::backend::types::InboxCategory::Updates,
+                snippet: "All 68 checks passed on Windows and Linux runners.".into(),
+                ..Default::default()
             },
             EnvelopeSummary {
                 id: "demo-3".into(),
@@ -250,6 +374,11 @@ impl Workspace {
                 raw_date: "2026-11-19T17:12:00Z".into(),
                 message_id: "<demo-3@buildsystems.io>".into(),
                 is_read: true,
+                thread_id: "thr-3".into(),
+                labels: vec!["INBOX".into()],
+                is_important: true,
+                category: crate::backend::types::InboxCategory::Primary,
+                ..Default::default()
             },
             EnvelopeSummary {
                 id: "demo-4".into(),
@@ -262,6 +391,10 @@ impl Workspace {
                 raw_date: "2026-11-18T08:00:00Z".into(),
                 message_id: "<demo-4@rust-lang.org>".into(),
                 is_read: true,
+                thread_id: "thr-4".into(),
+                labels: vec!["INBOX".into()],
+                category: crate::backend::types::InboxCategory::Forums,
+                ..Default::default()
             },
             EnvelopeSummary {
                 id: "demo-5".into(),
@@ -274,6 +407,11 @@ impl Workspace {
                 raw_date: "2026-11-17T14:30:00Z".into(),
                 message_id: "<demo-5@stripe.com>".into(),
                 is_read: true,
+                thread_id: "thr-5".into(),
+                labels: vec!["Finance".into(), "INBOX".into()],
+                has_attachment: true,
+                category: crate::backend::types::InboxCategory::Promotions,
+                ..Default::default()
             },
         ];
 
@@ -402,8 +540,8 @@ impl Workspace {
         self.rebuild_visible_indices();
     }
 
-    /// Returns true if every whitespace-separated term in `query` matches
-    /// the envelope's subject, from, to, or optional body text (case-insensitive).
+    /// Returns true if `query` (full Gmail search grammar) matches
+    /// the envelope and optional body text.
     pub fn envelope_matches_query(
         env: &EnvelopeSummary,
         body: Option<&str>,
@@ -413,18 +551,14 @@ impl Workspace {
         if trimmed.is_empty() {
             return true;
         }
-        let subj = env.subject.to_lowercase();
-        let from = env.from.to_lowercase();
-        let to = env.to.to_lowercase();
-        let body_lower = body.map(|b| b.to_lowercase());
-
-        trimmed.split_whitespace().all(|raw_term| {
-            let term = raw_term.to_lowercase();
-            subj.contains(&term)
-                || from.contains(&term)
-                || to.contains(&term)
-                || body_lower.as_deref().is_some_and(|b| b.contains(&term))
-        })
+        let expr = crate::backend::search_query::parse_gmail_query(trimmed);
+        let msg = crate::backend::search_query::SearchableMessage::new(
+            "INBOX",
+            env,
+            body,
+            env.star_type.is_some(),
+        );
+        expr.matches(&msg)
     }
 
     /// Recompute `visible_indices` ONLY when data, route, filter, or search query change.
@@ -444,15 +578,54 @@ impl Workspace {
             self.visible_indices.clear();
             self.visible_indices.reserve(source.len().min(256));
 
+            let is_inbox_tabbed = self.active_route == ActiveRoute::Mail
+                && self.selected_folder.eq_ignore_ascii_case("INBOX")
+                && self.inbox_layout == InboxLayout::Default
+                && filter == MailFilter::All;
+            let active_tab = self.active_category_tab;
+
             for (idx, env) in source.iter().enumerate() {
+                if self.active_route == ActiveRoute::Snoozed && env.snooze_until.is_none() {
+                    continue;
+                }
                 let filter_ok = match filter {
                     MailFilter::All => true,
                     MailFilter::Unread => !env.is_read,
                     MailFilter::Starred => starred_uids.contains(&env.id),
                 };
-                if filter_ok {
-                    self.visible_indices.push(idx);
+                if !filter_ok {
+                    continue;
                 }
+                if is_inbox_tabbed && env.category != active_tab {
+                    continue;
+                }
+                self.visible_indices.push(idx);
+            }
+
+            match self.inbox_layout {
+                InboxLayout::ImportantFirst => {
+                    self.visible_indices.sort_by_key(|&i| !source[i].is_important);
+                }
+                InboxLayout::UnreadFirst => {
+                    self.visible_indices.sort_by_key(|&i| source[i].is_read);
+                }
+                InboxLayout::StarredFirst => {
+                    self.visible_indices
+                        .sort_by_key(|&i| !starred_uids.contains(&source[i].id));
+                }
+                InboxLayout::PriorityInbox => {
+                    self.visible_indices.sort_by_key(|&i| {
+                        let e = &source[i];
+                        if e.is_important && !e.is_read {
+                            0u8
+                        } else if starred_uids.contains(&e.id) {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    });
+                }
+                InboxLayout::Default | InboxLayout::MultipleInboxes => {}
             }
             return;
         }
@@ -715,6 +888,52 @@ impl Workspace {
                     self.searching = false;
                 }
             }
+            BackendEvent::LabelsLoaded(labels) => {
+                self.user_labels = labels;
+            }
+            BackendEvent::RawSourceLoaded { raw, .. } => {
+                self.show_original_raw = Some(raw);
+                self.show_original_open = true;
+            }
+            BackendEvent::SnoozedLoaded(items) => {
+                self.snoozed = items;
+            }
+            BackendEvent::SnoozeWoken { folder, uid } => {
+                self.snoozed.retain(|s| !(s.folder == folder && s.uid == uid));
+                if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+                    env.snooze_until = None;
+                    env.is_read = false;
+                }
+                self.status_message = "Snoozed conversation resurfaced in Inbox".into();
+                self.rebuild_visible_indices();
+            }
+            BackendEvent::ScheduledLoaded(items) => {
+                self.scheduled_sends = items;
+            }
+            BackendEvent::TemplatesLoaded(items) => {
+                self.templates = items;
+            }
+            BackendEvent::ComposeDraftsLoaded(items) => {
+                self.compose_drafts = items;
+            }
+            BackendEvent::FiltersLoaded(items) => {
+                self.local_filters = items;
+            }
+            BackendEvent::VacationLoaded(vac) => {
+                self.vacation = vac;
+            }
+            BackendEvent::AttachmentSaved {
+                filename,
+                path,
+                opened,
+            } => {
+                self.status_message = if opened {
+                    format!("Opened {filename} ({path})")
+                } else {
+                    format!("Saved {filename} to {path}")
+                };
+                self.last_error = None;
+            }
             BackendEvent::EmailSent => {
                 self.status_message = "Email sent".into();
                 self.last_error = None;
@@ -828,6 +1047,60 @@ impl Workspace {
                     .find(|((_, id), _)| id == uid)
                     .map(|(_, body)| body)
             })
+    }
+
+    pub fn selected_email_folder(&self) -> String {
+        if let Some(uid) = self.selected_email_uid.as_ref() {
+            if self
+                .bodies
+                .contains_key(&(self.selected_folder.clone(), uid.clone()))
+            {
+                return self.selected_folder.clone();
+            }
+            if let Some((folder, _)) = self
+                .search_merged_envelopes
+                .iter()
+                .find(|(_, e)| &e.id == uid)
+            {
+                return folder.clone();
+            }
+            if let Some((folder, _)) = self.search_results.iter().find(|(_, e)| &e.id == uid) {
+                return folder.clone();
+            }
+            if let Some(((folder, _), _)) = self.bodies.iter().find(|((_, id), _)| id == uid) {
+                return folder.clone();
+            }
+        }
+        self.selected_folder.clone()
+    }
+
+    pub fn download_attachment(
+        &mut self,
+        folder: String,
+        uid: String,
+        attachment_index: usize,
+        filename: String,
+        open_after_save: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_demo_mode {
+            self.status_message = format!("Preview mode — \"{filename}\" is a sample attachment");
+            cx.notify();
+            return;
+        }
+        self.status_message = if open_after_save {
+            format!("Opening {filename}…")
+        } else {
+            format!("Downloading {filename}…")
+        };
+        let _ = self.cmd_tx.send(BackendCommand::DownloadAttachment {
+            folder,
+            uid,
+            attachment_index,
+            filename,
+            open_after_save,
+        });
+        cx.notify();
     }
 
     pub fn unread_count_for(&self, folder: &str) -> usize {
@@ -1413,15 +1686,35 @@ impl Workspace {
         cx.notify();
     }
 
+    fn initial_body_with_signature(&self) -> String {
+        let sig = self.signature.trim();
+        if sig.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n-- \n{sig}")
+        }
+    }
+
     pub fn open_compose(&mut self, cx: &mut Context<Self>) {
         let next_session = self.compose.session_id.wrapping_add(1);
+        let body = self.initial_body_with_signature();
         self.compose = ComposeState {
             open: true,
             session_id: next_session,
             mode_title: "New Message".into(),
             to: String::new(),
+            cc: String::new(),
+            bcc: String::new(),
+            show_cc_bcc: false,
             subject: String::new(),
-            body: String::new(),
+            body,
+            plain_text_mode: false,
+            in_reply_to: None,
+            references: None,
+            reply_all_orig_to: None,
+            reply_all_orig_cc: None,
+            attachments: Vec::new(),
+            draft_id: None,
             error: None,
         };
         self.command_palette_open = false;
@@ -1464,6 +1757,8 @@ impl Workspace {
             format!("Re: {}", env.subject)
         };
         let next_session = self.compose.session_id.wrapping_add(1);
+        let in_reply_to = (!env.message_id.trim().is_empty()).then(|| env.message_id.clone());
+        let body = self.initial_body_with_signature();
         self.compose = ComposeState {
             open: true,
             session_id: next_session,
@@ -1473,8 +1768,18 @@ impl Workspace {
                 "Reply".into()
             },
             to,
+            cc: String::new(),
+            bcc: String::new(),
+            show_cc_bcc: false,
             subject,
-            body: String::new(),
+            body,
+            plain_text_mode: false,
+            in_reply_to: in_reply_to.clone(),
+            references: in_reply_to,
+            reply_all_orig_to: reply_all.then(|| env.to.clone()),
+            reply_all_orig_cc: reply_all.then(|| env.cc.clone()),
+            attachments: Vec::new(),
+            draft_id: None,
             error: None,
         };
         self.command_palette_open = false;
@@ -1495,13 +1800,30 @@ impl Workspace {
             format!("Fwd: {}", env.subject)
         };
         let next_session = self.compose.session_id.wrapping_add(1);
+        let sig = self.initial_body_with_signature();
+        let fwd_body = format_forward_body(&env.from, &env.date, &env.subject, &original);
+        let body = if sig.is_empty() {
+            fwd_body
+        } else {
+            format!("{sig}\n{fwd_body}")
+        };
         self.compose = ComposeState {
             open: true,
             session_id: next_session,
             mode_title: "Forward Message".into(),
             to: String::new(),
+            cc: String::new(),
+            bcc: String::new(),
+            show_cc_bcc: false,
             subject,
-            body: format_forward_body(&env.from, &env.date, &env.subject, &original),
+            body,
+            plain_text_mode: false,
+            in_reply_to: None,
+            references: None,
+            reply_all_orig_to: None,
+            reply_all_orig_cc: None,
+            attachments: Vec::new(),
+            draft_id: None,
             error: None,
         };
         self.command_palette_open = false;
@@ -1517,7 +1839,11 @@ impl Workspace {
         self.input_selected_all = false;
         if matches!(
             self.active_input,
-            ActiveInput::ComposeTo | ActiveInput::ComposeSubject | ActiveInput::ComposeBody
+            ActiveInput::ComposeTo
+                | ActiveInput::ComposeCc
+                | ActiveInput::ComposeBcc
+                | ActiveInput::ComposeSubject
+                | ActiveInput::ComposeBody
         ) {
             self.active_input = ActiveInput::None;
         }
@@ -1539,18 +1865,956 @@ impl Workspace {
             return;
         }
         self.compose.error = None;
+        let cc = self.compose.cc.trim().to_string();
+        let bcc = self.compose.bcc.trim().to_string();
         let subject = self.compose.subject.clone();
         let body = self.compose.body.clone();
-        let _ = self.cmd_tx.send(BackendCommand::SendEmail {
+        let plain_text = self.compose.plain_text_mode;
+        let in_reply_to = self.compose.in_reply_to.clone();
+        let references = self.compose.references.clone();
+        let attachments: Vec<String> = self
+            .compose
+            .attachments
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        if let Some(draft_id) = self.compose.draft_id.take() {
+            self.delete_compose_draft(draft_id, cx);
+        }
+
+        if self.undo_send_secs > 0 && !self.is_demo_mode {
+            self.undo_counter = self.undo_counter.wrapping_add(1);
+            let toast_id = self.undo_counter;
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            self.pending_undo = Some(PendingUndoToast {
+                id: toast_id,
+                message: format!("Message sent — Undo ({}s)", self.undo_send_secs),
+                action: UndoActionKind::SendEmail {
+                    from,
+                    to,
+                    cc,
+                    bcc,
+                    subject,
+                    body,
+                    plain_text,
+                    in_reply_to,
+                    references,
+                    attachments,
+                    send_at_epoch: now_epoch + self.undo_send_secs,
+                },
+                is_send_hold: true,
+            });
+            self.compose.open = false;
+            self.active_input = ActiveInput::None;
+            self.status_message = "Sending… (Undo available)".into();
+            let delay = std::time::Duration::from_secs(self.undo_send_secs);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |ws, cx| {
+                    ws.commit_pending_send_if_matching(toast_id, cx);
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        let html_body = (!plain_text).then(|| compose_text_to_html(&body));
+        let _ = self.cmd_tx.send(BackendCommand::SendRichEmail {
             from,
             to,
+            cc,
+            bcc,
             subject,
-            body,
+            text_body: body,
+            html_body,
+            in_reply_to,
+            references,
+            attachments,
         });
         self.compose.open = false;
         self.active_input = ActiveInput::None;
         self.status_message = "Sending email…".into();
         cx.notify();
+    }
+
+    pub fn pick_compose_attachments(&mut self, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                for p in paths {
+                    ws.add_compose_attachment(p, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn add_compose_attachment(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if !self.compose.attachments.contains(&path) {
+            self.compose.attachments.push(path);
+            cx.notify();
+        }
+    }
+
+    pub fn remove_compose_attachment(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.compose.attachments.len() {
+            self.compose.attachments.remove(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn save_compose_draft(&mut self, cx: &mut Context<Self>) {
+        let now_epoch = now_epoch_secs() as i64;
+        let id = self.compose.draft_id.unwrap_or_else(|| {
+            self.compose_drafts
+                .iter()
+                .map(|d| d.id)
+                .max()
+                .unwrap_or(0)
+                + 1
+        });
+        let draft = ComposeDraft {
+            id,
+            to: self.compose.to.clone(),
+            cc: self.compose.cc.clone(),
+            bcc: self.compose.bcc.clone(),
+            subject: self.compose.subject.clone(),
+            body: self.compose.body.clone(),
+            plain_text: self.compose.plain_text_mode,
+            in_reply_to: self.compose.in_reply_to.clone(),
+            references: self.compose.references.clone(),
+            attachments: self
+                .compose
+                .attachments
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            updated_at_epoch: now_epoch,
+        };
+        if let Some(pos) = self.compose_drafts.iter().position(|d| d.id == id) {
+            self.compose_drafts[pos] = draft.clone();
+        } else {
+            self.compose_drafts.insert(0, draft.clone());
+        }
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::SaveComposeDraft(draft));
+        }
+        self.compose.open = false;
+        self.compose.draft_id = None;
+        self.active_input = ActiveInput::None;
+        self.status_message = "Draft saved".into();
+        cx.notify();
+    }
+
+    pub fn load_compose_draft(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(draft) = self.compose_drafts.iter().find(|d| d.id == id).cloned() else {
+            return;
+        };
+        let next_session = self.compose.session_id.wrapping_add(1);
+        self.compose = ComposeState {
+            open: true,
+            session_id: next_session,
+            mode_title: "Saved Draft".into(),
+            to: draft.to,
+            cc: draft.cc.clone(),
+            bcc: draft.bcc.clone(),
+            show_cc_bcc: !draft.cc.is_empty() || !draft.bcc.is_empty(),
+            subject: draft.subject,
+            body: draft.body,
+            plain_text_mode: draft.plain_text,
+            in_reply_to: draft.in_reply_to,
+            references: draft.references,
+            reply_all_orig_to: None,
+            reply_all_orig_cc: None,
+            attachments: draft
+                .attachments
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            draft_id: Some(draft.id),
+            error: None,
+        };
+        self.active_input = ActiveInput::ComposeBody;
+        cx.notify();
+    }
+
+    pub fn delete_compose_draft(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.compose_drafts.retain(|d| d.id != id);
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::DeleteComposeDraft { id });
+        }
+        cx.notify();
+    }
+
+    pub fn commit_pending_send_if_matching(&mut self, toast_id: u64, cx: &mut Context<Self>) {
+        let Some(ref pending) = self.pending_undo else {
+            return;
+        };
+        if pending.id != toast_id || !pending.is_send_hold {
+            return;
+        }
+        let Some(toast) = self.pending_undo.take() else {
+            return;
+        };
+        if let UndoActionKind::SendEmail {
+            from,
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+            plain_text,
+            in_reply_to,
+            references,
+            attachments,
+            ..
+        } = toast.action
+        {
+            let html_body = (!plain_text).then(|| compose_text_to_html(&body));
+            let _ = self.cmd_tx.send(BackendCommand::SendRichEmail {
+                from,
+                to,
+                cc,
+                bcc,
+                subject,
+                text_body: body,
+                html_body,
+                in_reply_to,
+                references,
+                attachments,
+            });
+            self.status_message = "Sending email…".into();
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(toast) = self.pending_undo.take() else {
+            return;
+        };
+        match toast.action {
+            UndoActionKind::SendEmail {
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+                plain_text,
+                in_reply_to,
+                references,
+                attachments,
+                ..
+            } => {
+                let next_session = self.compose.session_id.wrapping_add(1);
+                self.compose = ComposeState {
+                    open: true,
+                    session_id: next_session,
+                    mode_title: "New Message".into(),
+                    to,
+                    cc: cc.clone(),
+                    bcc: bcc.clone(),
+                    show_cc_bcc: !cc.is_empty() || !bcc.is_empty(),
+                    subject,
+                    body,
+                    plain_text_mode: plain_text,
+                    in_reply_to,
+                    references,
+                    reply_all_orig_to: None,
+                    reply_all_orig_cc: None,
+                    attachments: attachments.into_iter().map(std::path::PathBuf::from).collect(),
+                    draft_id: None,
+                    error: None,
+                };
+                self.active_input = ActiveInput::ComposeBody;
+                self.status_message = "Send cancelled — restored draft".into();
+            }
+            UndoActionKind::Archive { envelope, .. } | UndoActionKind::Delete { envelope, .. } => {
+                let uid = envelope.id.clone();
+                if self.active_uid_set.insert(uid.clone()) {
+                    self.active_envelopes.insert(0, envelope);
+                    self.selected_email_uid = Some(uid);
+                    self.rebuild_visible_indices();
+                }
+                self.status_message = "Action undone".into();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn rotate_star_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.selected_email_uid.clone() else {
+            return;
+        };
+        let current = self
+            .active_envelopes
+            .iter()
+            .find(|e| e.id == uid)
+            .and_then(|e| e.star_type)
+            .or_else(|| {
+                if self.starred_uids.contains(&uid) {
+                    Some(StarType::YellowStar)
+                } else {
+                    None
+                }
+            });
+        let next = StarType::next_in_cycle(current, &self.enabled_stars);
+        if next.is_some() {
+            self.starred_uids.insert(uid.clone());
+            if let Some(env) = self.active_envelopes.iter().find(|e| e.id == uid).cloned() {
+                if !self.starred_envelopes.iter().any(|e| e.id == uid) {
+                    self.starred_envelopes.push(env);
+                }
+            }
+        } else {
+            self.starred_uids.remove(&uid);
+            self.starred_envelopes.retain(|e| e.id != uid);
+        }
+        if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+            env.star_type = next;
+        }
+        if let Some(env) = self.starred_envelopes.iter_mut().find(|e| e.id == uid) {
+            env.star_type = next;
+        }
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::SetStarType {
+                folder: self.selected_email_folder(),
+                uid,
+                star: next,
+            });
+        }
+        self.status_message = match next {
+            Some(s) => format!("Starred ({})", s.slug()),
+            None => "Star removed".into(),
+        };
+        if self.active_route == ActiveRoute::Starred || self.filter == MailFilter::Starred {
+            self.rebuild_visible_indices();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_select_uid(&mut self, uid: &str, cx: &mut Context<Self>) {
+        if !self.selected_uids.remove(uid) {
+            self.selected_uids.insert(uid.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn select_all_visible(&mut self, cx: &mut Context<Self>) {
+        let len = self.visible_count();
+        for i in 0..len {
+            if let Some(env) = self.visible_envelope_at(i) {
+                self.selected_uids.insert(env.id.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_uids.clear();
+        cx.notify();
+    }
+
+    pub fn bulk_archive(&mut self, cx: &mut Context<Self>) {
+        let uids: Vec<String> = self.selected_uids.drain().collect();
+        if uids.is_empty() {
+            return;
+        }
+        let folder = self.selected_folder.clone();
+        for uid in &uids {
+            self.active_envelopes.retain(|e| &e.id != uid);
+            self.active_uid_set.remove(uid);
+            self.starred_envelopes.retain(|e| &e.id != uid);
+            if !self.is_demo_mode {
+                let _ = self.cmd_tx.send(BackendCommand::Archive {
+                    folder: folder.clone(),
+                    uid: uid.clone(),
+                });
+            }
+        }
+        self.rebuild_visible_indices();
+        self.status_message = format!("Archived {} conversation(s)", uids.len());
+        cx.notify();
+    }
+
+    pub fn bulk_delete(&mut self, cx: &mut Context<Self>) {
+        let uids: Vec<String> = self.selected_uids.drain().collect();
+        if uids.is_empty() {
+            return;
+        }
+        let folder = self.selected_folder.clone();
+        for uid in &uids {
+            self.active_envelopes.retain(|e| &e.id != uid);
+            self.active_uid_set.remove(uid);
+            self.starred_envelopes.retain(|e| &e.id != uid);
+            if !self.is_demo_mode {
+                let _ = self.cmd_tx.send(BackendCommand::Delete {
+                    folder: folder.clone(),
+                    uid: uid.clone(),
+                });
+            }
+        }
+        self.rebuild_visible_indices();
+        self.status_message = format!("Moved {} conversation(s) to Trash", uids.len());
+        cx.notify();
+    }
+
+    pub fn bulk_mark_read(&mut self, is_read: bool, cx: &mut Context<Self>) {
+        let uids: Vec<String> = self.selected_uids.iter().cloned().collect();
+        if uids.is_empty() {
+            return;
+        }
+        let folder = self.selected_folder.clone();
+        for env in &mut self.active_envelopes {
+            if self.selected_uids.contains(&env.id) {
+                env.is_read = is_read;
+            }
+        }
+        if !self.is_demo_mode {
+            for uid in &uids {
+                let _ = self.cmd_tx.send(BackendCommand::SetRead {
+                    folder: folder.clone(),
+                    uid: uid.clone(),
+                    is_read,
+                });
+            }
+        }
+        self.selected_uids.clear();
+        self.rebuild_visible_indices();
+        self.status_message = if is_read {
+            format!("Marked {} as read", uids.len())
+        } else {
+            format!("Marked {} as unread", uids.len())
+        };
+        cx.notify();
+    }
+
+    pub fn snooze_selected(&mut self, hours: i64, cx: &mut Context<Self>) {
+        let Some(uid) = self.selected_email_uid.clone() else {
+            return;
+        };
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let wake_at = now_epoch + hours * 3600;
+        let folder = self.selected_email_folder();
+        if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+            env.snooze_until = Some(wake_at);
+        }
+        self.snoozed.push(SnoozedItem {
+            folder: folder.clone(),
+            uid: uid.clone(),
+            wake_at_epoch: wake_at,
+        });
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::Snooze {
+                folder,
+                uid,
+                wake_at_epoch: wake_at,
+            });
+        }
+        self.status_message = format!("Snoozed for {hours}h");
+        self.rebuild_visible_indices();
+        cx.notify();
+    }
+
+    pub fn toggle_mute_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.selected_email_uid.clone() else {
+            return;
+        };
+        let mut now_muted = false;
+        if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+            env.is_muted = !env.is_muted;
+            now_muted = env.is_muted;
+        }
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::SetMute {
+                folder: self.selected_email_folder(),
+                uid,
+                muted: now_muted,
+            });
+        }
+        self.status_message = if now_muted {
+            "Conversation muted".into()
+        } else {
+            "Conversation unmuted".into()
+        };
+        cx.notify();
+    }
+
+    pub fn toggle_important_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.selected_email_uid.clone() else {
+            return;
+        };
+        let mut now_imp = false;
+        if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+            env.is_important = !env.is_important;
+            now_imp = env.is_important;
+        }
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::SetImportant {
+                folder: self.selected_email_folder(),
+                uid,
+                important: now_imp,
+            });
+        }
+        self.status_message = if now_imp {
+            "Marked as Important".into()
+        } else {
+            "Marked as not important".into()
+        };
+        cx.notify();
+    }
+
+    pub fn report_spam_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.selected_email_uid.clone() else {
+            return;
+        };
+        let folder = self.selected_email_folder();
+        self.active_envelopes.retain(|e| e.id != uid);
+        self.active_uid_set.remove(&uid);
+        self.starred_envelopes.retain(|e| e.id != uid);
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::ReportSpam { folder, uid });
+        }
+        self.rebuild_visible_indices();
+        self.status_message = "Reported as Spam".into();
+        cx.notify();
+    }
+
+    pub fn open_show_original(&mut self, cx: &mut Context<Self>) {
+        let Some(env) = self.selected_envelope().cloned() else {
+            return;
+        };
+        let folder = self.selected_email_folder();
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::GetRawSource {
+                folder,
+                uid: env.id.clone(),
+            });
+            self.status_message = "Loading original RFC 5322 source…".into();
+        } else {
+            let raw = format!(
+                "From: {}\r\nTo: {}\r\nSubject: {}\r\nMessage-ID: {}\r\nAuthentication-Results: spf=pass dkim=pass dmarc=pass\r\n\r\n{}",
+                env.from,
+                env.to,
+                env.subject,
+                env.message_id,
+                self.selected_body().cloned().unwrap_or_default()
+            );
+            self.show_original_raw = Some(raw);
+            self.show_original_open = true;
+        }
+        cx.notify();
+    }
+
+    pub fn schedule_compose_send(&mut self, delay_secs: i64, cx: &mut Context<Self>) {
+        let to = self.compose.to.trim().to_string();
+        if to.is_empty() {
+            self.compose.error = Some("Please enter at least one recipient.".into());
+            cx.notify();
+            return;
+        }
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let item = ScheduledEmail {
+            id: (self.scheduled_sends.len() + 1) as i64,
+            from: self.config.account.email.clone(),
+            to,
+            cc: self.compose.cc.clone(),
+            bcc: self.compose.bcc.clone(),
+            subject: self.compose.subject.clone(),
+            body: self.compose.body.clone(),
+            send_at_epoch: now_epoch + delay_secs,
+            in_reply_to: self.compose.in_reply_to.clone(),
+            references: self.compose.references.clone(),
+        };
+        self.scheduled_sends.push(item.clone());
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::ScheduleSend(item));
+        }
+        self.compose.open = false;
+        self.active_input = ActiveInput::None;
+        self.status_message = "Email scheduled".into();
+        cx.notify();
+    }
+
+    pub fn cancel_scheduled_send(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(pos) = self.scheduled_sends.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let item = self.scheduled_sends.remove(pos);
+        if !self.is_demo_mode {
+            let _ = self
+                .cmd_tx
+                .send(BackendCommand::CancelScheduledSend { id });
+        }
+        let next_session = self.compose.session_id.wrapping_add(1);
+        self.compose = ComposeState {
+            open: true,
+            session_id: next_session,
+            mode_title: "Scheduled Draft".into(),
+            to: item.to,
+            cc: item.cc.clone(),
+            bcc: item.bcc.clone(),
+            show_cc_bcc: !item.cc.is_empty() || !item.bcc.is_empty(),
+            subject: item.subject,
+            body: item.body,
+            plain_text_mode: false,
+            in_reply_to: item.in_reply_to,
+            references: item.references,
+            reply_all_orig_to: None,
+            reply_all_orig_cc: None,
+            attachments: Vec::new(),
+            draft_id: None,
+            error: None,
+        };
+        self.active_input = ActiveInput::ComposeBody;
+        self.status_message = "Scheduled send cancelled — moved to draft".into();
+        cx.notify();
+    }
+
+    pub fn unsnooze_email(&mut self, folder: &str, uid: &str, cx: &mut Context<Self>) {
+        self.snoozed
+            .retain(|s| !(s.folder == folder && s.uid == uid));
+        if let Some(env) = self.active_envelopes.iter_mut().find(|e| e.id == uid) {
+            env.snooze_until = None;
+        }
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::Unsnooze {
+                folder: folder.to_string(),
+                uid: uid.to_string(),
+            });
+        }
+        self.rebuild_visible_indices();
+        self.status_message = "Unsnoozed message".into();
+        cx.notify();
+    }
+
+    pub fn move_selected_email(&mut self, target_folder: &str, cx: &mut Context<Self>) {
+        let Some(uid) = self.selected_email_uid.clone() else {
+            return;
+        };
+        let folder = self.selected_email_folder();
+        if folder.eq_ignore_ascii_case(target_folder) {
+            return;
+        }
+        let prev_vis_idx = self.selected_visible_index().unwrap_or(0);
+        self.active_envelopes.retain(|e| e.id != uid);
+        self.active_uid_set.remove(&uid);
+        self.starred_envelopes.retain(|e| e.id != uid);
+        let unread = self.active_envelopes.iter().filter(|e| !e.is_read).count();
+        self.unread_counts.insert(folder.clone(), unread);
+        self.rebuild_visible_indices();
+        let next_uid = next_index_after_removal(prev_vis_idx, self.visible_count())
+            .and_then(|ix| self.visible_envelope_at(ix))
+            .map(|e| e.id.clone());
+        self.selected_email_uid = next_uid.clone();
+        if let Some(ref next) = next_uid {
+            self.request_message_body(&folder, next);
+        }
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::MoveEmail {
+                folder,
+                uid,
+                target_folder: target_folder.to_string(),
+            });
+        }
+        self.status_message = format!("Moved to {}", folder_display_name(target_folder));
+        cx.notify();
+    }
+
+    pub fn create_user_label(&mut self, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .user_labels
+            .iter()
+            .any(|l| l.name.eq_ignore_ascii_case(trimmed))
+        {
+            return;
+        }
+        let id = format!("lbl_{}", trimmed.to_ascii_lowercase().replace(' ', "_"));
+        let label = UserLabel {
+            id,
+            name: trimmed.to_string(),
+            bg_color: Some("#3b82f6".into()),
+            text_color: Some("#ffffff".into()),
+            is_system: false,
+        };
+        self.user_labels.push(label.clone());
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::CreateLabel {
+                name: label.name,
+                bg_color: label.bg_color,
+                text_color: label.text_color,
+            });
+        }
+        self.status_message = format!("Created label \"{trimmed}\"");
+        cx.notify();
+    }
+
+    pub fn delete_user_label(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.user_labels.retain(|l| l.id != id);
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::DeleteLabel {
+                id: id.to_string(),
+            });
+        }
+        self.status_message = "Deleted label".into();
+        cx.notify();
+    }
+
+    pub fn delete_template(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.templates.retain(|t| t.id != id);
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::DeleteTemplate { id });
+        }
+        self.status_message = "Deleted template".into();
+        cx.notify();
+    }
+
+    pub fn delete_local_filter(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.local_filters.retain(|f| f.id != id);
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::DeleteFilter { id });
+        }
+        self.status_message = "Deleted filter".into();
+        cx.notify();
+    }
+
+    pub fn save_compose_as_template(&mut self, cx: &mut Context<Self>) {
+        let name = if self.compose.subject.trim().is_empty() {
+            format!("Template {}", self.templates.len() + 1)
+        } else {
+            self.compose.subject.trim().to_string()
+        };
+        let tmpl = EmailTemplate {
+            id: (self.templates.len() + 1) as i64,
+            name: name.clone(),
+            subject: self.compose.subject.clone(),
+            body: self.compose.body.clone(),
+        };
+        self.templates.push(tmpl);
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::SaveTemplate {
+                name: name.clone(),
+                subject: self.compose.subject.clone(),
+                body: self.compose.body.clone(),
+            });
+        }
+        self.status_message = format!("Saved template \"{name}\"");
+        cx.notify();
+    }
+
+    pub fn apply_template(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Some(tmpl) = self.templates.iter().find(|t| t.id == id).cloned() {
+            if self.compose.subject.trim().is_empty() {
+                self.compose.subject = tmpl.subject;
+            }
+            if !self.compose.body.is_empty() && !self.compose.body.ends_with('\n') {
+                self.compose.body.push_str("\n\n");
+            }
+            self.compose.body.push_str(&tmpl.body);
+            self.compose.session_id = self.compose.session_id.wrapping_add(1);
+            self.status_message = format!("Inserted template \"{}\"", tmpl.name);
+            cx.notify();
+        }
+    }
+
+    pub fn create_filter_from_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let filter = LocalFilter {
+            id: (self.local_filters.len() + 1) as i64,
+            query: q.clone(),
+            add_label: Some("Filtered".into()),
+            archive: false,
+            mark_read: false,
+            star: false,
+        };
+        self.local_filters.push(filter.clone());
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::SaveFilter(filter));
+        }
+        self.status_message = format!("Created filter for \"{q}\"");
+        cx.notify();
+    }
+
+    fn sync_preferences_to_config(&mut self) {
+        self.config.preferences = crate::config::PreferencesSection {
+            inbox_layout: self.inbox_layout,
+            display_density: self.display_density,
+            reading_pane_mode: self.reading_pane_mode,
+            conversation_view: self.conversation_view,
+            block_external_images: self.block_external_images,
+            undo_send_secs: self.undo_send_secs,
+            signature: self.signature.clone(),
+            vacation: self.vacation.clone(),
+        };
+        if self.persist_config {
+            let _ = self.config.save();
+        }
+    }
+
+    pub fn set_inbox_layout(&mut self, layout: InboxLayout, cx: &mut Context<Self>) {
+        self.inbox_layout = layout;
+        self.sync_preferences_to_config();
+        self.rebuild_visible_indices();
+        cx.notify();
+    }
+
+    pub fn set_category_tab(&mut self, tab: InboxCategory, cx: &mut Context<Self>) {
+        self.active_category_tab = tab;
+        self.rebuild_visible_indices();
+        cx.notify();
+    }
+
+    pub fn set_display_density(&mut self, density: DisplayDensity, cx: &mut Context<Self>) {
+        self.display_density = density;
+        self.sync_preferences_to_config();
+        cx.notify();
+    }
+
+    pub fn set_reading_pane_mode(&mut self, mode: ReadingPaneMode, cx: &mut Context<Self>) {
+        self.reading_pane_mode = mode;
+        self.sync_preferences_to_config();
+        cx.notify();
+    }
+
+    pub fn set_conversation_view(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.conversation_view = enabled;
+        self.sync_preferences_to_config();
+        cx.notify();
+    }
+
+    pub fn set_block_external_images(&mut self, block: bool, cx: &mut Context<Self>) {
+        self.block_external_images = block;
+        self.sync_preferences_to_config();
+        cx.notify();
+    }
+
+    pub fn set_undo_send_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
+        self.undo_send_secs = secs;
+        self.sync_preferences_to_config();
+        cx.notify();
+    }
+
+    pub fn set_signature(&mut self, sig: String, cx: &mut Context<Self>) {
+        self.signature = sig;
+        self.sync_preferences_to_config();
+        self.status_message = "Signature saved".into();
+        cx.notify();
+    }
+
+    pub fn update_vacation(&mut self, vac: VacationSettings, cx: &mut Context<Self>) {
+        self.vacation = vac.clone();
+        self.sync_preferences_to_config();
+        if !self.is_demo_mode {
+            let _ = self.cmd_tx.send(BackendCommand::UpdateVacation(vac));
+        }
+        self.status_message = if self.vacation.enabled {
+            "Vacation responder enabled".into()
+        } else {
+            "Vacation responder disabled".into()
+        };
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_imap_smtp_account(
+        &mut self,
+        name: String,
+        email: String,
+        imap_host: String,
+        imap_port: u16,
+        smtp_host: String,
+        smtp_port: u16,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        let email_trimmed = email.trim().to_string();
+        if email_trimmed.is_empty() || imap_host.trim().is_empty() {
+            self.auth_status = Some("Email and IMAP host are required.".into());
+            cx.notify();
+            return;
+        }
+        let name_trimmed = if name.trim().is_empty() {
+            email_trimmed
+                .split('@')
+                .next()
+                .unwrap_or("Account")
+                .to_string()
+        } else {
+            name.trim().to_string()
+        };
+        self.config.account.name = name_trimmed;
+        self.config.account.email = email_trimmed.clone();
+        self.config.imap.host = imap_host.trim().to_string();
+        self.config.imap.port = imap_port;
+        self.config.imap.login = email_trimmed.clone();
+        self.config.imap.encryption = if imap_port == 993 {
+            crate::config::EncryptionMode::Tls
+        } else {
+            crate::config::EncryptionMode::Starttls
+        };
+        if !smtp_host.trim().is_empty() {
+            self.config.smtp = Some(crate::config::SmtpSection {
+                host: smtp_host.trim().to_string(),
+                port: smtp_port,
+                encryption: if smtp_port == 465 {
+                    crate::config::EncryptionMode::Tls
+                } else {
+                    crate::config::EncryptionMode::Starttls
+                },
+                login: email_trimmed.clone(),
+                password_command: None,
+            });
+        }
+        if !password.is_empty() {
+            if let Err(err) = crate::auth::token_store::save_password(&email_trimmed, &password) {
+                self.auth_status = Some(format!("Failed to save password to keyring: {err}"));
+                cx.notify();
+                return;
+            }
+        }
+        if self.persist_config {
+            let _ = self.config.save();
+        }
+        self.last_error = None;
+        self.auth_status = Some(format!("Saved account {email_trimmed}; connecting…"));
+        self.syncing = true;
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::UpdateConfig(self.config.clone()));
+        let _ = self.cmd_tx.send(BackendCommand::Reconnect);
+        cx.notify();
+    }
+
+    pub fn compute_inbox_nudges(&mut self) {
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(1_796_000_000);
+        self.nudges = compute_nudges(&self.active_envelopes, &self.config.account.email, now_epoch);
     }
 
     pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
@@ -1676,6 +2940,8 @@ impl Workspace {
             ActiveInput::FindInEmail => Some(&self.email_find_query),
             ActiveInput::CommandPalette => Some(&self.command_palette_query),
             ActiveInput::ComposeTo => Some(&self.compose.to),
+            ActiveInput::ComposeCc => Some(&self.compose.cc),
+            ActiveInput::ComposeBcc => Some(&self.compose.bcc),
             ActiveInput::ComposeSubject => Some(&self.compose.subject),
             ActiveInput::ComposeBody => Some(&self.compose.body),
             ActiveInput::None => None,
@@ -1719,6 +2985,14 @@ impl Workspace {
             ActiveInput::ComposeTo => {
                 self.compose.to.clear();
                 self.compose.error = None;
+                true
+            }
+            ActiveInput::ComposeCc => {
+                self.compose.cc.clear();
+                true
+            }
+            ActiveInput::ComposeBcc => {
+                self.compose.bcc.clear();
                 true
             }
             ActiveInput::ComposeSubject => {
@@ -1798,6 +3072,8 @@ impl Workspace {
                 self.compose.to.push_str(text);
                 self.compose.error = None;
             }
+            ActiveInput::ComposeCc => self.compose.cc.push_str(text),
+            ActiveInput::ComposeBcc => self.compose.bcc.push_str(text),
             ActiveInput::ComposeSubject => self.compose.subject.push_str(text),
             ActiveInput::ComposeBody => self.compose.body.push_str(text),
             ActiveInput::None => return,
@@ -1833,6 +3109,12 @@ impl Workspace {
                 self.compose.to.pop();
                 self.compose.error = None;
             }
+            ActiveInput::ComposeCc => {
+                self.compose.cc.pop();
+            }
+            ActiveInput::ComposeBcc => {
+                self.compose.bcc.pop();
+            }
             ActiveInput::ComposeSubject => {
                 self.compose.subject.pop();
             }
@@ -1860,6 +3142,8 @@ impl Workspace {
                 self.compose.error = None;
                 &mut self.compose.to
             }
+            ActiveInput::ComposeCc => &mut self.compose.cc,
+            ActiveInput::ComposeBcc => &mut self.compose.bcc,
             ActiveInput::ComposeSubject => &mut self.compose.subject,
             ActiveInput::ComposeBody => &mut self.compose.body,
             ActiveInput::None => return,

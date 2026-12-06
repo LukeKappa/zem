@@ -30,7 +30,7 @@ fn count_block_stats(blocks: &[RichBlock]) -> (usize, usize, usize, usize, usize
             RichBlock::Quote { text } | RichBlock::CodeBlock { text } => {
                 text_chars += text.chars().count();
             }
-            RichBlock::ListItem { text, spans } => {
+            RichBlock::ListItem { text, spans, .. } => {
                 text_chars += text.chars().count();
                 links += spans.iter().filter(|s| s.link_url.is_some()).count();
             }
@@ -48,7 +48,7 @@ fn count_block_stats(blocks: &[RichBlock]) -> (usize, usize, usize, usize, usize
                 images += 1;
                 text_chars += alt.chars().count();
             }
-            RichBlock::Row { cells } => {
+            RichBlock::Row { cells, .. } => {
                 containers += 1;
                 for c in cells {
                     let (tc, l, bt, im, co) = count_block_stats(c);

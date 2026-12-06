@@ -13,6 +13,7 @@ fn test_envelope_summary_clone() {
         raw_date: "2023-01-01T00:00:00Z".into(),
         message_id: "<123@mac>".into(),
         is_read: true,
+        ..Default::default()
     };
     
     let cloned = env.clone();
@@ -34,6 +35,7 @@ fn test_envelope_summary_debug_format() {
         raw_date: "2023-01-01T00:00:00Z".into(),
         message_id: "<123@mac>".into(),
         is_read: true,
+        ..Default::default()
     };
     
     let formatted = format!("{:?}", env);
@@ -127,6 +129,7 @@ fn test_config_apply_account_email_updates_name_and_logins_on_switch() {
             credentials_file: None,
             redirect_uri: None,
         }),
+        preferences: Default::default(),
     };
 
     cfg.apply_account_email("luke3esterhuizen@gmail.com");
@@ -170,6 +173,7 @@ fn test_config_clear_account_fields_preserves_oauth_and_servers() {
             credentials_file: None,
             redirect_uri: None,
         }),
+        preferences: Default::default(),
     };
 
     cfg.clear_account_fields();
@@ -269,4 +273,82 @@ fn test_resolve_special_folder_gmail_and_aliases() {
         resolve_special_folder("archive", &aliases, &custom_folders),
         "Custom Archive"
     );
+}
+
+#[test]
+fn test_config_preferences_backwards_compat_and_roundtrip() {
+    use zem::backend::types::{DisplayDensity, InboxLayout, ReadingPaneMode};
+    use zem::config::Config;
+
+    let legacy_toml = r#"
+[account]
+name = "Alice"
+email = "alice@example.com"
+
+[imap]
+host = "imap.example.com"
+port = 993
+encryption = "tls"
+login = "alice@example.com"
+"#;
+    let mut cfg: Config = toml::from_str(legacy_toml).expect("legacy config without [preferences] must parse");
+    assert_eq!(cfg.preferences.inbox_layout, InboxLayout::Default);
+    assert_eq!(cfg.preferences.display_density, DisplayDensity::Default);
+    assert_eq!(cfg.preferences.reading_pane_mode, ReadingPaneMode::Right);
+    assert!(cfg.preferences.conversation_view);
+    assert!(!cfg.preferences.block_external_images);
+    assert_eq!(cfg.preferences.undo_send_secs, 5);
+
+    cfg.preferences.inbox_layout = InboxLayout::UnreadFirst;
+    cfg.preferences.display_density = DisplayDensity::Compact;
+    cfg.preferences.reading_pane_mode = ReadingPaneMode::Bottom;
+    cfg.preferences.conversation_view = false;
+    cfg.preferences.block_external_images = true;
+    cfg.preferences.undo_send_secs = 20;
+    cfg.preferences.signature = "Best,\nAlice".into();
+    cfg.preferences.vacation.enabled = true;
+    cfg.preferences.vacation.subject = "OOO".into();
+
+    let encoded = toml::to_string_pretty(&cfg).unwrap();
+    let decoded: Config = toml::from_str(&encoded).unwrap();
+    assert_eq!(decoded.preferences, cfg.preferences);
+}
+
+#[test]
+fn test_mail_provider_presets_all_six() {
+    use zem::config::{
+        AccountSection, Config, EncryptionMode, ImapSection, MailProviderPreset,
+    };
+
+    for preset in MailProviderPreset::ALL {
+        let mut cfg = Config {
+            account: AccountSection {
+                name: String::new(),
+                email: String::new(),
+                folder_aliases: Default::default(),
+            },
+            imap: ImapSection {
+                host: "custom.imap.local".into(),
+                port: 993,
+                encryption: EncryptionMode::Tls,
+                login: String::new(),
+                password_command: None,
+            },
+            smtp: None,
+            oauth: None,
+            preferences: Default::default(),
+        };
+        cfg.apply_provider_preset(preset, "Bob", "bob@example.com");
+        assert_eq!(cfg.account.name, "Bob");
+        assert_eq!(cfg.account.email, "bob@example.com");
+        assert_eq!(cfg.imap.login, "bob@example.com");
+        if preset != MailProviderPreset::Custom {
+            let (ih, ip, _) = preset.imap_defaults();
+            let (sh, sp, _) = preset.smtp_defaults();
+            assert_eq!(cfg.imap.host, ih);
+            assert_eq!(cfg.imap.port, ip);
+            assert_eq!(cfg.smtp.as_ref().unwrap().host, sh);
+            assert_eq!(cfg.smtp.as_ref().unwrap().port, sp);
+        }
+    }
 }

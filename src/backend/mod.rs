@@ -1,5 +1,7 @@
 pub mod cache;
 pub mod connection;
+pub mod gmail_api;
+pub mod search_query;
 pub mod types;
 pub mod worker;
 

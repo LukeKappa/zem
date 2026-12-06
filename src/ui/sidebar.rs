@@ -74,7 +74,7 @@ impl Render for Sidebar {
         let starred_count = ws.starred_uids.len();
 
         let render_folder_list = |items: Vec<String>, prefix: &str| {
-            let mut list = v_flex().gap(px(2.));
+            let mut list = v_flex().w_full().gap(px(2.));
             for (idx, folder) in items.into_iter().enumerate() {
                 let is_selected = active_route == ActiveRoute::Mail && folder == selected_folder;
                 let unread = ws.unread_count_for(&folder);
@@ -94,8 +94,10 @@ impl Render for Sidebar {
                     theme.text_secondary
                 };
 
+                let prefix_owned = prefix.to_string();
                 let mut row = h_flex()
                     .id(SharedString::from(format!("sidebar-{prefix}-{idx}")))
+                    .debug_selector(move || format!("sidebar-{prefix_owned}-{idx}"))
                     .w_full()
                     .h(px(30.))
                     .px(px(8.))
@@ -163,9 +165,70 @@ impl Render for Sidebar {
             list
         };
 
-        let has_labels = !labels.is_empty();
+        let custom_labels: Vec<_> = ws
+            .user_labels
+            .iter()
+            .filter(|l| !l.is_system)
+            .cloned()
+            .collect();
+        let has_labels = !labels.is_empty() || !custom_labels.is_empty();
         let mailbox_rows = render_folder_list(mailboxes, "folder");
-        let label_rows = render_folder_list(labels, "label");
+        let mut label_rows = render_folder_list(labels, "label");
+        for (idx, ul) in custom_labels.into_iter().enumerate() {
+            let ws_flt = self.workspace.clone();
+            let ws_del = self.workspace.clone();
+            let lbl_name = ul.name.clone();
+            let lbl_id = ul.id.clone();
+            let dot_hex = ul
+                .bg_color
+                .as_deref()
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok())
+                .unwrap_or(0x3b82f6);
+            label_rows = label_rows.child(
+                h_flex()
+                    .id(SharedString::from(format!("sidebar-user-label-{idx}")))
+                    .debug_selector(move || format!("sidebar-user-label-{idx}"))
+                    .w_full()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(theme.radius_md)
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.nav_hover))
+                    .on_click(move |_, _, cx| {
+                        ws_flt.update(cx, |w, cx| {
+                            w.set_route(ActiveRoute::Mail, cx);
+                            w.set_search_query(format!("label:{lbl_name}"), cx);
+                        });
+                    })
+                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(dot_hex)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_secondary)
+                            .child(SharedString::from(ul.name)),
+                    )
+                    .child(
+                        div()
+                            .id(("sidebar-user-label-del", idx))
+                            .debug_selector(move || format!("sidebar-user-label-del-{idx}"))
+                            .px(px(4.))
+                            .text_size(px(11.))
+                            .text_color(theme.text_tertiary)
+                            .hover(|s| s.text_color(theme.danger))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                ws_del.update(cx, |w, cx| w.delete_user_label(&lbl_id, cx));
+                            })
+                            .child("×"),
+                    ),
+            );
+        }
 
         let ws_unread = self.workspace.clone();
         let ws_starred = self.workspace.clone();
@@ -174,6 +237,7 @@ impl Render for Sidebar {
         v_flex()
             .id("sidebar")
             .w(theme.sidebar_width)
+            .min_w(theme.sidebar_width)
             .h_full()
             .flex_shrink_0()
             .bg(theme.chrome)
@@ -187,6 +251,7 @@ impl Render for Sidebar {
             .child(
                 h_flex()
                     .id("sidebar-account-card")
+                    .debug_selector(|| "sidebar-account-card".into())
                     .w_full()
                     .px(px(8.))
                     .py(px(7.))
@@ -267,6 +332,7 @@ impl Render for Sidebar {
             // Mailboxes section
             .child(
                 v_flex()
+                    .w_full()
                     .gap(px(4.))
                     .child(
                         div()
@@ -283,6 +349,7 @@ impl Render for Sidebar {
             .when(has_labels, |this| {
                 this.child(
                     v_flex()
+                        .w_full()
                         .gap(px(4.))
                         .child(
                             div()
@@ -299,6 +366,7 @@ impl Render for Sidebar {
             // Views / Smart Filters section
             .child(
                 v_flex()
+                    .w_full()
                     .gap(px(2.))
                     .child(
                         div()
@@ -312,6 +380,7 @@ impl Render for Sidebar {
                     .child(
                         h_flex()
                             .id("sidebar-view-unread")
+                            .debug_selector(|| "sidebar-view-unread".into())
                             .w_full()
                             .h(px(30.))
                             .px(px(8.))
@@ -352,6 +421,7 @@ impl Render for Sidebar {
                     .child(
                         h_flex()
                             .id("sidebar-view-starred")
+                            .debug_selector(|| "sidebar-view-starred".into())
                             .w_full()
                             .h(px(30.))
                             .px(px(8.))
@@ -401,7 +471,55 @@ impl Render for Sidebar {
                                         .child(SharedString::from(starred_count.to_string())),
                                 )
                             }),
-                    ),
+                    )
+                    .child({
+                        let ws_snoozed = self.workspace.clone();
+                        let snoozed_count = ws.snoozed.len();
+                        h_flex()
+                            .id("view-snoozed")
+                            .debug_selector(|| "view-snoozed".into())
+                            .w_full()
+                            .h(px(30.))
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(theme.radius_md)
+                            .cursor_pointer()
+                            .when(active_route == ActiveRoute::Snoozed, |s| s.bg(theme.nav_selected))
+                            .when(active_route != ActiveRoute::Snoozed, |s| s.hover(|h| h.bg(theme.nav_hover)))
+                            .on_click(move |_, _, cx| {
+                                ws_snoozed.update(cx, |w, cx| w.set_route(ActiveRoute::Snoozed, cx));
+                            })
+                            .child(div().w(px(16.)).flex().items_center().justify_center().child(icon(IconName::Refresh, px(13.), theme.text_secondary)))
+                            .child(div().flex_1().text_size(px(13.)).text_color(theme.text_secondary).child("Snoozed"))
+                            .when(snoozed_count > 0, |this| {
+                                this.child(div().text_size(px(11.)).text_color(theme.text_tertiary).child(SharedString::from(snoozed_count.to_string())))
+                            })
+                    })
+                    .child({
+                        let ws_sched = self.workspace.clone();
+                        let sched_count = ws.scheduled_sends.len();
+                        h_flex()
+                            .id("view-scheduled")
+                            .debug_selector(|| "view-scheduled".into())
+                            .w_full()
+                            .h(px(30.))
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(theme.radius_md)
+                            .cursor_pointer()
+                            .when(active_route == ActiveRoute::Scheduled, |s| s.bg(theme.nav_selected))
+                            .when(active_route != ActiveRoute::Scheduled, |s| s.hover(|h| h.bg(theme.nav_hover)))
+                            .on_click(move |_, _, cx| {
+                                ws_sched.update(cx, |w, cx| w.set_route(ActiveRoute::Scheduled, cx));
+                            })
+                            .child(div().w(px(16.)).flex().items_center().justify_center().child(icon(IconName::Send, px(13.), theme.text_secondary)))
+                            .child(div().flex_1().text_size(px(13.)).text_color(theme.text_secondary).child("Scheduled"))
+                            .when(sched_count > 0, |this| {
+                                this.child(div().text_size(px(11.)).text_color(theme.text_tertiary).child(SharedString::from(sched_count.to_string())))
+                            })
+                    }),
             )
             // Subtle preview-mode callout if using demo data
             .when(is_demo, |this| {

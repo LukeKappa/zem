@@ -54,6 +54,7 @@ pub struct ZemApp {
     status_bar: Entity<StatusBar>,
     compose_modal: Entity<ComposeModal>,
     command_palette: Entity<CommandPalette>,
+    pending_chord: Option<(char, std::time::Instant)>,
 }
 
 /// Initialize `gpui-component` global state and themes.
@@ -93,7 +94,7 @@ impl ZemApp {
         let sidebar = cx.new(|cx| Sidebar::new(workspace.clone(), cx));
         let email_list = cx.new(|cx| EmailList::new(workspace.clone(), cx));
         let email_viewer = cx.new(|cx| EmailViewer::new(workspace.clone(), window, cx));
-        let settings_view = cx.new(|cx| SettingsView::new(workspace.clone(), cx));
+        let settings_view = cx.new(|cx| SettingsView::new(workspace.clone(), window, cx));
         let status_bar = cx.new(|cx| StatusBar::new(workspace.clone(), cx));
         let compose_modal = cx.new(|cx| ComposeModal::new(workspace.clone(), window, cx));
         let command_palette = cx.new(|cx| CommandPalette::new(workspace.clone(), window, cx));
@@ -112,11 +113,16 @@ impl ZemApp {
             status_bar,
             compose_modal,
             command_palette,
+            pending_chord: None,
         }
     }
 
     pub fn workspace(&self) -> &Entity<Workspace> {
         &self.workspace
+    }
+
+    pub fn scroll_settings_to(&self, y: Pixels, cx: &mut App) {
+        self.settings_view.read(cx).scroll_to_y(y);
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -201,7 +207,15 @@ impl ZemApp {
             let mut should_refocus_workspace = false;
             self.workspace.update(cx, |ws, cx| {
                 ws.input_selected_all = false;
-                if ws.command_palette_open {
+                if ws.shortcuts_modal_open {
+                    ws.shortcuts_modal_open = false;
+                    should_refocus_workspace = true;
+                    cx.notify();
+                } else if ws.show_original_open {
+                    ws.show_original_open = false;
+                    should_refocus_workspace = true;
+                    cx.notify();
+                } else if ws.command_palette_open {
                     ws.toggle_command_palette(cx);
                     should_refocus_workspace = true;
                 } else if ws.compose.open {
@@ -284,8 +298,132 @@ impl ZemApp {
             return;
         }
 
-        // Single-key mail triage & navigation shortcuts when no input/overlay is active
+        // Single-key mail triage, chords (`g + <key>`), & navigation shortcuts when no input/overlay is active
         if !palette_open && !compose_open && !email_find_open && route != ActiveRoute::Settings {
+            // `?` toggles the Keyboard Shortcuts cheat-sheet anywhere in mail view
+            if ks.key_char.as_deref() == Some("?") || (key == "/" && ks.modifiers.shift) {
+                self.workspace.update(cx, |ws, cx| {
+                    ws.shortcuts_modal_open = !ws.shortcuts_modal_open;
+                    cx.notify();
+                });
+                cx.stop_propagation();
+                return;
+            }
+
+            if self.workspace.read(cx).shortcuts_modal_open || self.workspace.read(cx).show_original_open {
+                return;
+            }
+
+            // Handle pending `g + <key>` Gmail navigation chord
+            if let Some((first, started)) = self.pending_chord {
+                self.pending_chord = None;
+                if started.elapsed() < std::time::Duration::from_millis(1200)
+                    && first == 'g'
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                {
+                    let matched = match key {
+                        "i" => {
+                            self.workspace.update(cx, |ws, cx| ws.select_folder("INBOX".into(), cx));
+                            true
+                        }
+                        "s" => {
+                            self.workspace.update(cx, |ws, cx| ws.set_route(ActiveRoute::Starred, cx));
+                            true
+                        }
+                        "b" => {
+                            self.workspace.update(cx, |ws, cx| ws.set_route(ActiveRoute::Snoozed, cx));
+                            true
+                        }
+                        "t" => {
+                            self.workspace.update(cx, |ws, cx| ws.select_folder("Sent".into(), cx));
+                            true
+                        }
+                        "d" => {
+                            self.workspace.update(cx, |ws, cx| ws.select_folder("Drafts".into(), cx));
+                            true
+                        }
+                        "a" => {
+                            self.workspace.update(cx, |ws, cx| ws.select_folder("All Mail".into(), cx));
+                            true
+                        }
+                        _ => false,
+                    };
+                    if matched {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+
+            // Start `g` chord
+            if key == "g" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift {
+                self.pending_chord = Some(('g', std::time::Instant::now()));
+                cx.stop_propagation();
+                return;
+            }
+
+            // Additional Gmail single-key shortcuts
+            if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                let handled_extra = self.workspace.update(cx, |ws, cx| match (key, ks.key_char.as_deref()) {
+                    (_, Some("/")) => {
+                        ws.active_input = ActiveInput::Search;
+                        cx.notify();
+                        true
+                    }
+                    ("x", _) => {
+                        if let Some(uid) = ws.selected_email_uid.clone() {
+                            ws.toggle_select_uid(&uid, cx);
+                        }
+                        true
+                    }
+                    ("s", _) if !ks.modifiers.shift => {
+                        ws.rotate_star_selected(cx);
+                        true
+                    }
+                    ("m", _) if !ks.modifiers.shift => {
+                        ws.toggle_mute_selected(cx);
+                        true
+                    }
+                    (_, Some("!")) | ("1", _) if ks.key_char.as_deref() == Some("!") || ks.modifiers.shift => {
+                        ws.report_spam_selected(cx);
+                        true
+                    }
+                    ("=", _) | (_, Some("+")) | (_, Some("=")) => {
+                        ws.toggle_important_selected(cx);
+                        true
+                    }
+                    ("i", _) if ks.modifiers.shift => {
+                        ws.bulk_mark_read(true, cx);
+                        true
+                    }
+                    ("u", _) if ks.modifiers.shift => {
+                        ws.bulk_mark_read(false, cx);
+                        true
+                    }
+                    ("z", _) if !ks.modifiers.shift => {
+                        ws.trigger_undo(cx);
+                        true
+                    }
+                    (_, Some("]")) => {
+                        ws.archive_selected(cx);
+                        ws.select_next_email(cx);
+                        true
+                    }
+                    (_, Some("[")) => {
+                        ws.archive_selected(cx);
+                        ws.select_prev_email(cx);
+                        true
+                    }
+                    _ => false,
+                });
+                if handled_extra {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
             let kb_action = {
                 let ws = self.workspace.read(cx);
                 let kb = &ws.keybinds;
@@ -359,20 +497,60 @@ impl Render for ZemApp {
 
         let theme = ws.theme.clone();
         let route = ws.active_route;
+        let reading_mode = ws.reading_pane_mode;
+        let shortcuts_open = ws.shortcuts_modal_open;
+        let show_orig_open = ws.show_original_open;
+        let show_orig_raw = ws.show_original_raw.clone();
+        let pending_undo = ws.pending_undo.clone();
 
         let main_content: AnyElement = if route == ActiveRoute::Settings {
             self.settings_view.clone().into_any_element()
         } else {
+            let split_panes: AnyElement = match reading_mode {
+                crate::backend::types::ReadingPaneMode::Right => h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.email_list.clone())
+                    .child(self.email_viewer.clone())
+                    .into_any_element(),
+                crate::backend::types::ReadingPaneMode::Bottom => v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(280.))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(self.email_list.clone()),
+                    )
+                    .child(self.email_viewer.clone())
+                    .into_any_element(),
+                crate::backend::types::ReadingPaneMode::None => h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(div().flex_1().h_full().child(self.email_list.clone()))
+                    .into_any_element(),
+            };
             h_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .child(self.sidebar.clone())
-                .child(self.email_list.clone())
-                .child(self.email_viewer.clone())
+                .child(split_panes)
                 .into_any_element()
         };
+
+        let ws_undo = self.workspace.clone();
+        let ws_undo_close = self.workspace.clone();
+        let ws_sc_close = self.workspace.clone();
+        let ws_orig_close = self.workspace.clone();
 
         div()
             .id("zem-root")
@@ -407,6 +585,246 @@ impl Render for ZemApp {
             )
             .child(self.compose_modal.clone())
             .child(self.command_palette.clone())
+            .when_some(pending_undo, |this, toast| {
+                this.child(
+                    h_flex()
+                        .id("undo-toast")
+                        .absolute()
+                        .left(px(64.))
+                        .bottom(px(38.))
+                        .px(px(14.))
+                        .py(px(8.))
+                        .gap(px(12.))
+                        .items_center()
+                        .rounded(theme.radius_md)
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.text_primary)
+                                .child(SharedString::from(toast.message)),
+                        )
+                        .child(
+                            div()
+                                .id("undo-toast-btn")
+                                .debug_selector(|| "undo-toast-btn".into())
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(theme.radius_sm)
+                                .bg(theme.accent_soft)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    ws_undo.update(cx, |w, cx| w.trigger_undo(cx));
+                                })
+                                .child("Undo"),
+                        )
+                        .child(
+                            div()
+                                .id("undo-toast-dismiss")
+                                .debug_selector(|| "undo-toast-dismiss".into())
+                                .text_size(px(11.))
+                                .text_color(theme.text_tertiary)
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    ws_undo_close.update(cx, |w, cx| {
+                                        w.pending_undo = None;
+                                        cx.notify();
+                                    });
+                                })
+                                .child("✕"),
+                        ),
+                )
+            })
+            .when(shortcuts_open, |this| {
+                let rows = [
+                    ("g + i / s / b", "Go to Inbox / Starred / Snoozed"),
+                    ("g + t / d / a", "Go to Sent / Drafts / All Mail"),
+                    ("j / k", "Next / previous conversation"),
+                    ("c / r / a / f", "Compose / Reply / Reply All / Forward"),
+                    ("e / # / !", "Archive / Delete / Report Spam"),
+                    ("s / + / m", "Rotate Superstar / Important / Mute"),
+                    ("x / Shift+I / Shift+U", "Select / Mark Read / Mark Unread"),
+                    ("[ / ] / z", "Archive & prev/next / Undo"),
+                    ("Ctrl+K / / / Ctrl+F", "Command Palette / Search / Find in email"),
+                    ("?", "Toggle this keyboard shortcuts guide"),
+                ];
+                let mut list = v_flex().gap(px(6.));
+                for (keys, desc) in rows {
+                    list = list.child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .py(px(4.))
+                            .border_b_1()
+                            .border_color(theme.hairline)
+                            .child(div().text_size(px(12.)).text_color(theme.text_secondary).child(desc))
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(theme.radius_sm)
+                                    .bg(theme.surface_secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child(keys),
+                            ),
+                    );
+                }
+                this.child(
+                    div()
+                        .id("shortcuts-modal-backdrop")
+                        .debug_selector(|| "shortcuts-modal-backdrop".into())
+                        .absolute()
+                        .inset_0()
+                        .bg(theme.backdrop)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(move |_, _, cx| {
+                            ws_sc_close.update(cx, |w, cx| {
+                                w.shortcuts_modal_open = false;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            v_flex()
+                                .id("shortcuts-modal")
+                                .w(px(500.))
+                                .p(px(18.))
+                                .gap(px(10.))
+                                .rounded(theme.radius_lg)
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.border)
+                                .shadow_lg()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child("Keyboard Shortcuts"),
+                                )
+                                .child(list),
+                        ),
+                )
+            })
+            .when(show_orig_open, |this| {
+                let raw_text = show_orig_raw.unwrap_or_else(|| "(loading…)".into());
+                let raw_copy = raw_text.clone();
+                let raw_save = raw_text.clone();
+                this.child(
+                    div()
+                        .id("show-original-backdrop")
+                        .debug_selector(|| "show-original-backdrop".into())
+                        .absolute()
+                        .inset_0()
+                        .bg(theme.backdrop)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(move |_, _, cx| {
+                            ws_orig_close.update(cx, |w, cx| {
+                                w.show_original_open = false;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            v_flex()
+                                .id("show-original-modal")
+                                .w(px(680.))
+                                .h(px(480.))
+                                .p(px(16.))
+                                .gap(px(10.))
+                                .rounded(theme.radius_lg)
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.border)
+                                .shadow_lg()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child("Original Message (RFC 5322)"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .id("show-orig-copy")
+                                                        .debug_selector(|| "show-orig-copy".into())
+                                                        .px(px(8.))
+                                                        .py(px(4.))
+                                                        .rounded(theme.radius_sm)
+                                                        .bg(theme.surface_secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .text_size(px(11.5))
+                                                        .cursor_pointer()
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    raw_copy.clone(),
+                                                                ),
+                                                            );
+                                                        })
+                                                        .child("Copy"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("show-orig-download")
+                                                        .debug_selector(|| "show-orig-download".into())
+                                                        .px(px(8.))
+                                                        .py(px(4.))
+                                                        .rounded(theme.radius_sm)
+                                                        .bg(theme.surface_secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .text_size(px(11.5))
+                                                        .cursor_pointer()
+                                                        .on_click(move |_, _, _| {
+                                                            let p = dirs::download_dir()
+                                                                .unwrap_or_else(std::env::temp_dir)
+                                                                .join("original_message.eml");
+                                                            let _ = std::fs::write(p, &raw_save);
+                                                        })
+                                                        .child("Download .eml"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("show-orig-scroll")
+                                        .flex_1()
+                                        .overflow_y_scroll()
+                                        .p(px(10.))
+                                        .rounded(theme.radius_md)
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.hairline)
+                                        .text_size(px(11.))
+                                        .text_color(theme.text_secondary)
+                                        .child(SharedString::from(raw_text)),
+                                ),
+                        ),
+                )
+            })
     }
 }
 

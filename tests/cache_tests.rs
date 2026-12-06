@@ -51,6 +51,7 @@ fn test_save_and_load_envelopes() {
         raw_date: "2023-01-01T00:00:00Z".into(),
         message_id: "<abc>".into(),
         is_read: false,
+        ..Default::default()
     };
     cache.save_envelopes("INBOX", &[env]).unwrap();
 
@@ -73,6 +74,7 @@ fn test_envelopes_scoped_to_folder() {
         raw_date: "0".into(),
         message_id: "".into(),
         is_read: false,
+        ..Default::default()
     };
     let mut env2 = env1.clone();
     env2.id = "2".into();
@@ -89,6 +91,44 @@ fn test_envelopes_scoped_to_folder() {
 fn test_load_envelopes_empty() {
     let cache = setup_cache();
     assert!(cache.load_envelopes("INBOX").is_empty());
+}
+
+#[test]
+fn test_compose_drafts_save_update_load_and_delete() {
+    use zem::backend::types::ComposeDraft;
+
+    let cache = EmailCache::open_in_memory().unwrap();
+    let draft = ComposeDraft {
+        id: 0,
+        to: "alice@example.com".into(),
+        cc: "bob@example.com".into(),
+        bcc: String::new(),
+        subject: "Draft Subject".into(),
+        body: "Hello **Alice**".into(),
+        plain_text: false,
+        in_reply_to: Some("<msg1@example.com>".into()),
+        references: None,
+        attachments: vec!["/tmp/a.pdf".into()],
+        updated_at_epoch: 1000,
+    };
+    let id = cache.save_compose_draft(&draft).unwrap();
+    assert!(id > 0);
+    let loaded = cache.load_compose_drafts();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, id);
+    assert_eq!(loaded[0].to, "alice@example.com");
+    assert_eq!(loaded[0].attachments, vec!["/tmp/a.pdf".to_string()]);
+
+    let mut updated = loaded[0].clone();
+    updated.subject = "Updated Draft".into();
+    updated.updated_at_epoch = 2000;
+    cache.save_compose_draft(&updated).unwrap();
+    let loaded2 = cache.load_compose_drafts();
+    assert_eq!(loaded2.len(), 1);
+    assert_eq!(loaded2[0].subject, "Updated Draft");
+
+    cache.delete_compose_draft(id).unwrap();
+    assert!(cache.load_compose_drafts().is_empty());
 }
 
 // ── Message Body ──────────────────────────────────────────────
@@ -238,6 +278,7 @@ fn test_upsert_and_paginated_envelopes() {
             raw_date: format!("2026-11-{i:02}T10:00:00Z"),
             message_id: format!("<{i}@example.com>"),
             is_read: i % 2 == 0,
+            ..Default::default()
         })
         .collect();
     let page2: Vec<EnvelopeSummary> = (6..=10)
@@ -252,6 +293,7 @@ fn test_upsert_and_paginated_envelopes() {
             raw_date: format!("2026-11-{i:02}T10:00:00Z"),
             message_id: format!("<{i}@example.com>"),
             is_read: true,
+            ..Default::default()
         })
         .collect();
 
@@ -288,6 +330,7 @@ fn test_search_envelopes_matches_subject_sender_and_body_multiword() {
                     raw_date: "2026-12-03T10:00:00Z".into(),
                     message_id: "<101@reddit.com>".into(),
                     is_read: false,
+                    ..Default::default()
                 },
                 EnvelopeSummary {
                     id: "102".into(),
@@ -300,6 +343,7 @@ fn test_search_envelopes_matches_subject_sender_and_body_multiword() {
                     raw_date: "2026-12-02T10:00:00Z".into(),
                     message_id: "<102@example.com>".into(),
                     is_read: true,
+                    ..Default::default()
                 },
             ],
         )
@@ -318,6 +362,7 @@ fn test_search_envelopes_matches_subject_sender_and_body_multiword() {
                 raw_date: "2026-12-01T10:00:00Z".into(),
                 message_id: "<201@acme.io>".into(),
                 is_read: true,
+                ..Default::default()
             }],
         )
         .unwrap();
