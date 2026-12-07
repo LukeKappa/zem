@@ -1,3 +1,4 @@
 /target
-/client_secret_790570978324-3nkoqeqce73vkcuqrp3mecg4v68a1ag6.apps.googleusercontent.com.json
-/client_secret_976791439068-mao396hk1pstr8ik1p4qdc0dr1ksuo59.apps.googleusercontent.com.json
+/client_secret*.json
+/.env
+/.env.local

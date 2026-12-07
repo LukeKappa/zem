@@ -4,6 +4,21 @@ use serde::{Deserialize, Serialize};
 
 const SERVICE: &str = "zem-oauth";
 
+/// Execute a synchronous OS keyring operation safely even when called from inside
+/// a Tokio runtime (including `spawn_blocking` threads).
+///
+/// On Linux, `keyring` uses `secret-service` / `zbus::blocking`, which internally calls
+/// `block_on` and panics with "Cannot start a runtime from within a runtime" if a Tokio
+/// runtime handle is active on the current thread. Spawning a plain OS thread detaches
+/// from Tokio's thread-local runtime context.
+fn run_keyring_op<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(f).join().ok()
+    } else {
+        Some(f())
+    }
+}
+
 /// Saved OAuth tokens.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tokens {
@@ -69,49 +84,59 @@ pub fn save_tokens(email: &str, tokens: &Tokens) -> Result<(), String> {
 }
 
 fn clear_keyring_entries(email: &str) {
-    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-access"), email) {
-        let _ = entry.delete_credential();
-    }
-    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-refresh"), email) {
-        let _ = entry.delete_credential();
-    }
-    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-email"), "default") {
-        let _ = entry.delete_credential();
-    }
+    let email = email.to_string();
+    let _ = run_keyring_op(move || {
+        if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-access"), &email) {
+            let _ = entry.delete_credential();
+        }
+        if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-refresh"), &email) {
+            let _ = entry.delete_credential();
+        }
+        if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-email"), "default") {
+            let _ = entry.delete_credential();
+        }
+    });
 }
 
 fn save_to_keyring(email: &str, tokens: &Tokens) -> Result<(), String> {
-    let email_entry = keyring::Entry::new(&format!("{SERVICE}-email"), "default")
-        .map_err(|e| format!("keyring entry error: {e}"))?;
-    email_entry
-        .set_password(email)
-        .map_err(|e| format!("keyring set email: {e}"))?;
-
-    let access_entry = keyring::Entry::new(&format!("{SERVICE}-access"), email)
-        .map_err(|e| format!("keyring entry error: {e}"))?;
-    access_entry
-        .set_password(&tokens.access_token)
-        .map_err(|e| format!("keyring set access_token: {e}"))?;
-
-    if let Some(ref refresh) = tokens.refresh_token {
-        let refresh_entry = keyring::Entry::new(&format!("{SERVICE}-refresh"), email)
+    let email = email.to_string();
+    let tokens = tokens.clone();
+    run_keyring_op(move || {
+        let email_entry = keyring::Entry::new(&format!("{SERVICE}-email"), "default")
             .map_err(|e| format!("keyring entry error: {e}"))?;
-        refresh_entry
-            .set_password(refresh)
-            .map_err(|e| format!("keyring set refresh_token: {e}"))?;
-    }
+        email_entry
+            .set_password(&email)
+            .map_err(|e| format!("keyring set email: {e}"))?;
 
-    Ok(())
+        let access_entry = keyring::Entry::new(&format!("{SERVICE}-access"), &email)
+            .map_err(|e| format!("keyring entry error: {e}"))?;
+        access_entry
+            .set_password(&tokens.access_token)
+            .map_err(|e| format!("keyring set access_token: {e}"))?;
+
+        if let Some(ref refresh) = tokens.refresh_token {
+            let refresh_entry = keyring::Entry::new(&format!("{SERVICE}-refresh"), &email)
+                .map_err(|e| format!("keyring entry error: {e}"))?;
+            refresh_entry
+                .set_password(refresh)
+                .map_err(|e| format!("keyring set refresh_token: {e}"))?;
+        }
+
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("keyring helper thread failed".into()))
 }
 
 /// Load the stored account email (the email discovered via OAuth).
 pub fn load_stored_email() -> Option<String> {
-    if let Ok(entry) = keyring::Entry::new(&format!("{SERVICE}-email"), "default") {
-        if let Ok(email) = entry.get_password() {
-            if !email.trim().is_empty() {
-                return Some(email);
-            }
-        }
+    let from_keyring = run_keyring_op(|| {
+        let entry = keyring::Entry::new(&format!("{SERVICE}-email"), "default").ok()?;
+        let email = entry.get_password().ok()?;
+        (!email.trim().is_empty()).then_some(email)
+    })
+    .flatten();
+    if from_keyring.is_some() {
+        return from_keyring;
     }
     load_fallback().and_then(|t| t.email)
 }
@@ -122,30 +147,37 @@ pub fn load_tokens(email: &str) -> Option<Tokens> {
         return None;
     }
 
-    if let Ok(access_entry) = keyring::Entry::new(&format!("{SERVICE}-access"), email) {
-        if let Ok(access_token) = access_entry.get_password() {
-            if !access_token.trim().is_empty() {
-                let refresh_token = keyring::Entry::new(&format!("{SERVICE}-refresh"), email)
-                    .ok()
-                    .and_then(|e| e.get_password().ok())
-                    .or_else(|| {
-                        load_fallback()
-                            .filter(|t| {
-                                t.email
-                                    .as_deref()
-                                    .map(|e| e.eq_ignore_ascii_case(email))
-                                    .unwrap_or(false)
-                            })
-                            .and_then(|t| t.refresh_token)
-                    });
-
-                return Some(Tokens {
-                    access_token,
-                    refresh_token,
-                    email: Some(email.to_string()),
-                });
-            }
+    let email_owned = email.to_string();
+    let keyring_tokens = run_keyring_op(move || {
+        let access_entry = keyring::Entry::new(&format!("{SERVICE}-access"), &email_owned).ok()?;
+        let access_token = access_entry.get_password().ok()?;
+        if access_token.trim().is_empty() {
+            return None;
         }
+        let refresh_token = keyring::Entry::new(&format!("{SERVICE}-refresh"), &email_owned)
+            .ok()
+            .and_then(|e| e.get_password().ok());
+        Some((access_token, refresh_token))
+    })
+    .flatten();
+
+    if let Some((access_token, keyring_refresh)) = keyring_tokens {
+        let refresh_token = keyring_refresh.or_else(|| {
+            load_fallback()
+                .filter(|t| {
+                    t.email
+                        .as_deref()
+                        .map(|e| e.eq_ignore_ascii_case(email))
+                        .unwrap_or(false)
+                })
+                .and_then(|t| t.refresh_token)
+        });
+
+        return Some(Tokens {
+            access_token,
+            refresh_token,
+            email: Some(email.to_string()),
+        });
     }
 
     load_fallback().filter(|t| {
@@ -169,11 +201,16 @@ pub fn save_password(email: &str, password: &str) -> Result<(), String> {
     if email.trim().is_empty() || password.is_empty() {
         return Err("Email and password must not be empty".into());
     }
-    let entry = keyring::Entry::new(PASSWORD_SERVICE, email.trim())
-        .map_err(|e| format!("keyring entry error: {e}"))?;
-    entry
-        .set_password(password)
-        .map_err(|e| format!("keyring set password: {e}"))
+    let trimmed = email.trim().to_string();
+    let pw = password.to_string();
+    run_keyring_op(move || {
+        let entry = keyring::Entry::new(PASSWORD_SERVICE, &trimmed)
+            .map_err(|e| format!("keyring entry error: {e}"))?;
+        entry
+            .set_password(&pw)
+            .map_err(|e| format!("keyring set password: {e}"))
+    })
+    .unwrap_or_else(|| Err("keyring helper thread failed".into()))
 }
 
 /// Load a stored IMAP/SMTP app password from the OS keyring.
@@ -182,10 +219,14 @@ pub fn load_password(email: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    keyring::Entry::new(PASSWORD_SERVICE, trimmed)
-        .ok()
-        .and_then(|e| e.get_password().ok())
-        .filter(|p| !p.is_empty())
+    let trimmed = trimmed.to_string();
+    run_keyring_op(move || {
+        keyring::Entry::new(PASSWORD_SERVICE, &trimmed)
+            .ok()
+            .and_then(|e| e.get_password().ok())
+            .filter(|p| !p.is_empty())
+    })
+    .flatten()
 }
 
 /// Delete a stored IMAP/SMTP app password from the OS keyring.
@@ -194,7 +235,10 @@ pub fn clear_password(email: &str) {
     if trimmed.is_empty() {
         return;
     }
-    if let Ok(entry) = keyring::Entry::new(PASSWORD_SERVICE, trimmed) {
-        let _ = entry.delete_credential();
-    }
+    let trimmed = trimmed.to_string();
+    let _ = run_keyring_op(move || {
+        if let Ok(entry) = keyring::Entry::new(PASSWORD_SERVICE, &trimmed) {
+            let _ = entry.delete_credential();
+        }
+    });
 }

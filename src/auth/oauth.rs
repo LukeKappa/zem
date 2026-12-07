@@ -100,7 +100,7 @@ pub async fn run_oauth_flow(
     // Open browser
     let _ = status_tx.send(super::AuthEvent::Status("Opening browser for Google sign-in…".into()));
 
-    if let Err(e) = open::that(auth_url.as_str()) {
+    if let Err(e) = crate::open_external(auth_url.as_str()) {
         return Err(format!("Failed to open browser automatically: {e}"));
     }
 

@@ -488,7 +488,7 @@ impl Render for SettingsView {
                 };
                 format!("{:?} OAuth ({short_id})", o.provider)
             }
-            Some(_) => "Not configured — click \"Import Google OAuth JSON…\" below".into(),
+            Some(_) => "Not configured — set ZEM_GOOGLE_CLIENT_ID/SECRET, drop client_secret_*.json in config dir, or import below".into(),
             None => "Not configured (using password command)".into(),
         };
 

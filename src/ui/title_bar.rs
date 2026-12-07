@@ -130,7 +130,7 @@ impl Render for TitleBar {
                     .items_center()
                     .justify_between()
                     .window_control_area(WindowControlArea::Drag)
-                    .when(is_linux, |this| {
+                    .when(is_linux && is_client_decorated, |this| {
                         this.on_mouse_down(MouseButton::Left, |_, window, _| {
                             window.start_window_move();
                         })

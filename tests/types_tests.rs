@@ -352,3 +352,89 @@ fn test_mail_provider_presets_all_six() {
         }
     }
 }
+
+#[test]
+fn test_oauth_env_and_json_resolution_and_precedence() {
+    use zem::auth::provider::OAuthProvider;
+    use zem::config::{AccountSection, Config, EncryptionMode, ImapSection, OAuthSection};
+
+    let make_cfg = |oauth: Option<OAuthSection>| Config {
+        account: AccountSection {
+            name: "Luke".into(),
+            email: "luke@example.com".into(),
+            folder_aliases: Default::default(),
+        },
+        imap: ImapSection {
+            host: "imap.gmail.com".into(),
+            port: 993,
+            encryption: EncryptionMode::Tls,
+            login: "luke@example.com".into(),
+            password_command: None,
+        },
+        smtp: None,
+        oauth,
+        preferences: Default::default(),
+    };
+
+    // 1. Direct runtime env vars populate unconfigured OAuth
+    unsafe {
+        std::env::set_var("ZEM_GOOGLE_CLIENT_ID", "env-client-id.apps.googleusercontent.com");
+        std::env::set_var("ZEM_GOOGLE_CLIENT_SECRET", "env-client-secret");
+        std::env::set_var("ZEM_GOOGLE_REDIRECT_URI", "http://127.0.0.1:43210");
+        std::env::remove_var("ZEM_GOOGLE_OAUTH_JSON");
+    }
+
+    let mut cfg = make_cfg(Some(OAuthSection {
+        client_id: "YOUR_CLIENT_ID".into(),
+        client_secret: "YOUR_CLIENT_SECRET".into(),
+        provider: OAuthProvider::Gmail,
+        credentials_file: None,
+        redirect_uri: None,
+    }));
+    cfg.resolve_oauth_defaults();
+    let oauth = cfg.oauth.as_ref().expect("env oauth should populate");
+    assert_eq!(oauth.client_id, "env-client-id.apps.googleusercontent.com");
+    assert_eq!(oauth.client_secret, "env-client-secret");
+    assert_eq!(oauth.redirect_uri.as_deref(), Some("http://127.0.0.1:43210"));
+
+    // 2. Explicit config.toml OAuth takes precedence over env vars
+    let mut explicit_cfg = make_cfg(Some(OAuthSection {
+        client_id: "explicit-id".into(),
+        client_secret: "explicit-secret".into(),
+        provider: OAuthProvider::Gmail,
+        credentials_file: None,
+        redirect_uri: None,
+    }));
+    explicit_cfg.resolve_oauth_defaults();
+    assert_eq!(explicit_cfg.oauth.as_ref().unwrap().client_id, "explicit-id");
+
+    // 3. ZEM_GOOGLE_OAUTH_JSON resolves from a JSON file path
+    let tmp_json = std::env::temp_dir().join(format!(
+        "zem-oauth-env-test-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &tmp_json,
+        r#"{"installed":{"client_id":"json-id.apps.googleusercontent.com","client_secret":"json-secret"}}"#,
+    )
+    .unwrap();
+
+    unsafe {
+        std::env::remove_var("ZEM_GOOGLE_CLIENT_ID");
+        std::env::remove_var("ZEM_GOOGLE_CLIENT_SECRET");
+        std::env::remove_var("ZEM_GOOGLE_REDIRECT_URI");
+        std::env::set_var("ZEM_GOOGLE_OAUTH_JSON", &tmp_json);
+    }
+
+    let mut json_cfg = make_cfg(None);
+    json_cfg.resolve_oauth_defaults();
+    let oauth = json_cfg.oauth.as_ref().expect("json env oauth should populate");
+    assert_eq!(oauth.client_id, "json-id.apps.googleusercontent.com");
+    assert_eq!(oauth.client_secret, "json-secret");
+
+    // Clean up
+    let _ = std::fs::remove_file(&tmp_json);
+    unsafe {
+        std::env::remove_var("ZEM_GOOGLE_OAUTH_JSON");
+    }
+}

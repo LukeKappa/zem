@@ -506,7 +506,7 @@ impl Render for EmailViewer {
                                                 let path = std::env::temp_dir()
                                                     .join("zem_preview_email.html");
                                                 if std::fs::write(&path, html).is_ok() {
-                                                    let _ = open::that(path);
+                                                    let _ = crate::open_external(path);
                                                 }
                                             }
                                         })
@@ -1244,7 +1244,7 @@ impl Render for EmailViewer {
                                             .text_color(theme.accent)
                                             .cursor_pointer()
                                             .on_click(move |_, _, _| {
-                                                let _ = open::that(&url);
+                                                let _ = crate::open_external(&url);
                                             })
                                             .child("Unsubscribe"),
                                     ),
@@ -1739,7 +1739,7 @@ fn render_rich_block(
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.9))
                     .on_click(move |_, _, _| {
-                        let _ = open::that(&target_url);
+                        let _ = crate::open_external(&target_url);
                     })
                     .child(
                         div()
@@ -1782,7 +1782,7 @@ fn render_rich_block(
                     .text_color(link_fg)
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_, _, _| {
-                        let _ = open::that(&target_url);
+                        let _ = crate::open_external(&target_url);
                     })
                     .child(styled);
                 if *align == TextAlign::Center {
@@ -1825,7 +1825,7 @@ fn render_rich_block(
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.85))
                         .on_click(move |_, _, _| {
-                            let _ = open::that(&url);
+                            let _ = crate::open_external(&url);
                         })
                 } else {
                     container
@@ -2184,7 +2184,7 @@ fn render_rich_text(
         InteractiveText::new(SharedString::from(id.to_string()), styled)
             .on_click(link_ranges, move |ix, _, _| {
                 if let Some(url) = link_urls.get(ix) {
-                    let _ = open::that(url);
+                    let _ = crate::open_external(url);
                 }
             })
             .into_any_element()

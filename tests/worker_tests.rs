@@ -1,13 +1,25 @@
 use flume::{Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use zem::backend::cache::EmailCache;
 use zem::backend::types::{BackendCommand, BackendEvent, EnvelopeSummary, PendingAction};
 use zem::backend::worker::worker_loop;
 use zem::config::{AccountSection, Config, ImapSection, SmtpSection};
 
+static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Helper to set up a headless worker loop in offline/invalid config mode
 async fn setup_worker_offline() -> (Sender<BackendCommand>, Receiver<BackendEvent>, EmailCache) {
-    let db_name = format!("zem_test_{}.db", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let seq = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let db_name = format!(
+        "zem_test_{}_{}_{}.db",
+        std::process::id(),
+        seq,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
     let db_path = std::env::temp_dir().join(db_name);
     
     // We open two connections to the same file. One for the test runner, one for the worker.
@@ -106,7 +118,7 @@ async fn test_list_envelopes_serves_cache_first() {
                 found = true;
                 break;
             }
-            BackendEvent::Error(_) => continue,
+            BackendEvent::Error(_) | BackendEvent::FoldersLoaded(_) => continue,
             _ => panic!("Expected EnvelopesLoaded, got {:?}", event),
         }
     }
@@ -130,7 +142,7 @@ async fn test_get_message_cache_hit_skips_imap() {
                 found = true;
                 break;
             }
-            BackendEvent::Error(_) => continue,
+            BackendEvent::Error(_) | BackendEvent::FoldersLoaded(_) => continue,
             _ => panic!("Expected MessageLoaded, got {:?}", event),
         }
     }
@@ -364,4 +376,21 @@ async fn test_search_emails_serves_cache_matches() {
     assert!(from_server);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].1.id, "501");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_token_store_safe_inside_tokio_runtime() {
+    // Regression test for Linux keyring/zbus panic ("Cannot start a runtime from within a runtime")
+    // when token_store functions are invoked directly inside Tokio async tasks or spawn_blocking.
+    let probe = "nonexistent-tokio-probe@example.invalid";
+    let _ = zem::auth::token_store::load_tokens(probe);
+    let _ = zem::auth::token_store::load_password(probe);
+    let _ = zem::auth::token_store::load_stored_email();
+
+    tokio::task::spawn_blocking(move || {
+        let _ = zem::auth::token_store::load_tokens(probe);
+        let _ = zem::auth::token_store::load_password(probe);
+    })
+    .await
+    .expect("spawn_blocking keyring probe must not panic");
 }

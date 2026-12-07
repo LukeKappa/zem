@@ -1179,7 +1179,7 @@ impl Workspace {
         if !path.exists() {
             let _ = self.themes_file.save();
         }
-        if let Err(e) = open::that(&path) {
+        if let Err(e) = crate::open_external(&path) {
             self.settings_notice = Some(format!("Could not open {}: {e}", path.display()));
         } else {
             self.settings_notice = Some("Opened themes.json — click Reload after editing.".into());
@@ -1243,7 +1243,7 @@ impl Workspace {
         if !path.exists() {
             let _ = self.keybinds.save();
         }
-        if let Err(e) = open::that(&path) {
+        if let Err(e) = crate::open_external(&path) {
             self.settings_notice = Some(format!("Could not open {}: {e}", path.display()));
         } else {
             self.settings_notice = Some("Opened keybinds.json — click Reload after editing.".into());
@@ -2871,8 +2871,11 @@ impl Workspace {
 
     pub fn start_oauth_signin(&mut self, cx: &mut Context<Self>) {
         if !self.config.has_valid_oauth() {
+            self.config.resolve_oauth_defaults();
+        }
+        if !self.config.has_valid_oauth() {
             self.auth_status = Some(
-                "OAuth credentials not configured yet. Click \"Import Google OAuth JSON…\" to load your client_secret_*.json file."
+                "OAuth credentials not configured yet. Set ZEM_GOOGLE_CLIENT_ID/ZEM_GOOGLE_CLIENT_SECRET (or ZEM_GOOGLE_OAUTH_JSON), or click \"Import Google OAuth JSON…\"."
                     .into(),
             );
             cx.notify();
@@ -2928,7 +2931,7 @@ impl Workspace {
 
     pub fn open_config_file(&mut self, cx: &mut Context<Self>) {
         let path = Config::path();
-        if let Err(e) = open::that(&path) {
+        if let Err(e) = crate::open_external(&path) {
             self.auth_status = Some(format!("Could not open {}: {e}", path.display()));
             cx.notify();
         }

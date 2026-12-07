@@ -1986,7 +1986,7 @@ async fn handle_download_attachment<T: BackendContext>(
 
     let mut opened = false;
     if open_after_save {
-        if open::that(&dest).is_ok() {
+        if crate::open_external(&dest).is_ok() {
             opened = true;
         }
     }

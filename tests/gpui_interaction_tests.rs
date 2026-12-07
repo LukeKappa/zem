@@ -94,6 +94,7 @@ fn setup_real_mailbox_window<'a>(
     &'a mut VisualTestContext,
     AnyWindowHandle,
 ) {
+    zem::set_external_open_disabled(true);
     cx.update(zem::ui::init_ui);
     let (cmd_tx, cmd_rx) = flume::unbounded();
     let (_event_tx, event_rx) = flume::unbounded();
@@ -499,28 +500,36 @@ fn test_title_bar_drag_and_window_controls_do_not_swallow_mouse_down(cx: &mut Te
     let drag_bounds = vcx
         .debug_bounds("titlebar-drag-region")
         .expect("Missing debug_bounds for titlebar-drag-region");
-    let min_bounds = vcx
-        .debug_bounds("win-btn-min")
-        .expect("Missing debug_bounds for win-btn-min");
-    let max_bounds = vcx
-        .debug_bounds("win-btn-max")
-        .expect("Missing debug_bounds for win-btn-max");
-    let close_bounds = vcx
-        .debug_bounds("win-btn-close")
-        .expect("Missing debug_bounds for win-btn-close");
+
+    let draws_window_controls = cfg!(target_os = "windows")
+        || (cfg!(target_os = "linux")
+            && matches!(
+                vcx.update(|w, _| w.window_decorations()),
+                gpui::Decorations::Client { .. }
+            ));
 
     // Drag region & window control buttons sit outside `zem-workspace-body`'s `track_focus`,
     // so clicking them must NEVER trigger focus-transfer `prevent_default()` that would swallow
-    // Windows `WM_NCLBUTTONDOWN` (HTCAPTION / HTMINBUTTON / HTMAXBUTTON / HTCLOSE).
-    let non_client_points = [
-        (
-            "titlebar-drag-region",
-            point(drag_bounds.left() + px(24.), drag_bounds.center().y),
-        ),
-        ("win-btn-min", min_bounds.center()),
-        ("win-btn-max", max_bounds.center()),
-        ("win-btn-close", close_bounds.center()),
-    ];
+    // Windows `WM_NCLBUTTONDOWN` (HTCAPTION / HTMINBUTTON / HTMAXBUTTON / HTCLOSE) or Linux drag.
+    let mut non_client_points = vec![(
+        "titlebar-drag-region",
+        point(drag_bounds.left() + px(24.), drag_bounds.center().y),
+    )];
+
+    if draws_window_controls {
+        let min_bounds = vcx
+            .debug_bounds("win-btn-min")
+            .expect("Missing debug_bounds for win-btn-min");
+        let max_bounds = vcx
+            .debug_bounds("win-btn-max")
+            .expect("Missing debug_bounds for win-btn-max");
+        let close_bounds = vcx
+            .debug_bounds("win-btn-close")
+            .expect("Missing debug_bounds for win-btn-close");
+        non_client_points.push(("win-btn-min", min_bounds.center()));
+        non_client_points.push(("win-btn-max", max_bounds.center()));
+        non_client_points.push(("win-btn-close", close_bounds.center()));
+    }
 
     for (label, pos) in non_client_points {
         vcx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::none());

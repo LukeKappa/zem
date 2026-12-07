@@ -99,6 +99,7 @@ fn setup_app(
     flume::Receiver<BackendCommand>,
     &mut VisualTestContext,
 ) {
+    zem::set_external_open_disabled(true);
     cx.update(zem::ui::init_ui);
     let (cmd_tx, cmd_rx) = flume::unbounded();
     let (_event_tx, event_rx) = flume::unbounded();
@@ -272,10 +273,20 @@ fn interact_title_bar_activity_rail_sidebar_and_status_bar(cx: &mut gpui::TestAp
     let next_theme = ws.read_with(vcx, |w, _| w.theme.name.clone());
     assert_ne!(initial_theme, next_theme);
 
-    // Non-client window controls render cleanly
-    assert_bounds(vcx, "win-btn-min");
-    assert_bounds(vcx, "win-btn-max");
-    assert_bounds(vcx, "win-btn-close");
+    // Draggable title bar region always renders; custom window controls render on Windows
+    // and Linux client-side-decorated windows (omitted on macOS and Linux SSD windows).
+    assert_bounds(vcx, "titlebar-drag-region");
+    let draws_window_controls = cfg!(target_os = "windows")
+        || (cfg!(target_os = "linux")
+            && matches!(
+                vcx.update(|w, _| w.window_decorations()),
+                gpui::Decorations::Client { .. }
+            ));
+    if draws_window_controls {
+        assert_bounds(vcx, "win-btn-min");
+        assert_bounds(vcx, "win-btn-max");
+        assert_bounds(vcx, "win-btn-close");
+    }
 }
 
 #[gpui::test]

@@ -190,6 +190,71 @@ impl OAuthSection {
             && !id.eq_ignore_ascii_case("YOUR_CLIENT_ID")
             && !secret.eq_ignore_ascii_case("YOUR_CLIENT_SECRET")
     }
+
+    /// Resolve Google OAuth credentials from runtime environment variables:
+    /// - `ZEM_GOOGLE_CLIENT_ID` + `ZEM_GOOGLE_CLIENT_SECRET` (+ optional `ZEM_GOOGLE_REDIRECT_URI`)
+    /// - or `ZEM_GOOGLE_OAUTH_JSON` pointing to a downloaded Google `client_secret_*.json`
+    pub fn from_env() -> Option<Self> {
+        let env_non_empty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        if let (Some(client_id), Some(client_secret)) = (
+            env_non_empty("ZEM_GOOGLE_CLIENT_ID"),
+            env_non_empty("ZEM_GOOGLE_CLIENT_SECRET"),
+        ) {
+            let section = Self {
+                client_id,
+                client_secret,
+                provider: OAuthProvider::Gmail,
+                credentials_file: None,
+                redirect_uri: env_non_empty("ZEM_GOOGLE_REDIRECT_URI"),
+            };
+            if section.is_configured() {
+                return Some(section);
+            }
+        }
+
+        if let Some(json_path) = env_non_empty("ZEM_GOOGLE_OAUTH_JSON") {
+            let path = PathBuf::from(&json_path);
+            if let Ok(creds) = GoogleOAuthCredentials::from_file(&path) {
+                let section = Self {
+                    client_id: creds.client_id,
+                    client_secret: creds.client_secret,
+                    provider: OAuthProvider::Gmail,
+                    credentials_file: Some(json_path),
+                    redirect_uri: creds.redirect_uri,
+                };
+                if section.is_configured() {
+                    return Some(section);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Resolve compile-time built-in Google OAuth credentials embedded by `build.rs`.
+    pub fn from_builtin() -> Option<Self> {
+        let client_id = option_env!("ZEM_BUILTIN_GOOGLE_CLIENT_ID")?.trim();
+        let client_secret = option_env!("ZEM_BUILTIN_GOOGLE_CLIENT_SECRET")?.trim();
+        let redirect_uri = option_env!("ZEM_BUILTIN_GOOGLE_REDIRECT_URI")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let section = Self {
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+            provider: OAuthProvider::Gmail,
+            credentials_file: None,
+            redirect_uri,
+        };
+        section.is_configured().then_some(section)
+    }
 }
 
 /// Parsed fields from a Google Cloud Console OAuth `client_secret_*.json` file.
@@ -440,30 +505,52 @@ impl Config {
         let mut cfg =
             toml::from_str::<Config>(&content).map_err(|e| format!("Config parse error: {e}"))?;
 
-        // 1. If `credentials_file` is explicitly configured and client_id/secret aren't valid yet, load it.
-        if !cfg.has_valid_oauth() {
-            let cred_path = cfg
-                .oauth
-                .as_ref()
-                .and_then(|o| o.credentials_file.as_ref())
-                .map(PathBuf::from)
-                .or_else(find_google_json_in_config_dir);
+        cfg.resolve_oauth_defaults();
 
-            if let Some(json_path) = cred_path {
-                if let Ok(creds) = GoogleOAuthCredentials::from_file(&json_path) {
-                    cfg.oauth = Some(OAuthSection {
-                        client_id: creds.client_id,
-                        client_secret: creds.client_secret,
-                        provider: OAuthProvider::Gmail,
-                        credentials_file: Some(json_path.display().to_string()),
-                        redirect_uri: creds.redirect_uri,
-                    });
-                    let _ = cfg.save();
-                }
+        Ok(cfg)
+    }
+
+    /// Fill `[oauth]` if not already explicitly configured in `config.toml`.
+    ///
+    /// Resolution order:
+    /// 1. Explicit `[oauth]` already configured in `config.toml`
+    /// 2. Runtime env vars (`ZEM_GOOGLE_CLIENT_ID`/`ZEM_GOOGLE_CLIENT_SECRET` or `ZEM_GOOGLE_OAUTH_JSON`)
+    /// 3. Explicit `credentials_file` or auto-discovered `client_secret*.json` in `~/.config/zem/`
+    /// 4. Compile-time built-in OAuth credentials (from `build.rs` / `.env` / build env)
+    pub fn resolve_oauth_defaults(&mut self) {
+        if self.has_valid_oauth() {
+            return;
+        }
+
+        if let Some(env_oauth) = OAuthSection::from_env() {
+            self.oauth = Some(env_oauth);
+            return;
+        }
+
+        let cred_path = self
+            .oauth
+            .as_ref()
+            .and_then(|o| o.credentials_file.as_ref())
+            .map(PathBuf::from)
+            .or_else(find_google_json_in_config_dir);
+
+        if let Some(json_path) = cred_path {
+            if let Ok(creds) = GoogleOAuthCredentials::from_file(&json_path) {
+                self.oauth = Some(OAuthSection {
+                    client_id: creds.client_id,
+                    client_secret: creds.client_secret,
+                    provider: OAuthProvider::Gmail,
+                    credentials_file: Some(json_path.display().to_string()),
+                    redirect_uri: creds.redirect_uri,
+                });
+                let _ = self.save();
+                return;
             }
         }
 
-        Ok(cfg)
+        if let Some(builtin) = OAuthSection::from_builtin() {
+            self.oauth = Some(builtin);
+        }
     }
 }
 
