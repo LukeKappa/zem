@@ -30,6 +30,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          ZEM_GOOGLE_CLIENT_ID: ${{ secrets.ZEM_GOOGLE_CLIENT_ID }}
+          ZEM_GOOGLE_CLIENT_SECRET: ${{ secrets.ZEM_GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Build Windows Setup installer (.exe)
