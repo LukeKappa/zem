@@ -179,16 +179,33 @@ pub struct OAuthSection {
     /// Optional explicit loopback redirect URI (useful for Google "web" OAuth clients).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
+    /// Optional Azure / Entra ID tenant ID or domain (defaults to "common" for Microsoft 365).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 impl OAuthSection {
     pub fn is_configured(&self) -> bool {
         let id = self.client_id.trim();
         let secret = self.client_secret.trim();
-        !id.is_empty()
-            && !secret.is_empty()
-            && !id.eq_ignore_ascii_case("YOUR_CLIENT_ID")
-            && !secret.eq_ignore_ascii_case("YOUR_CLIENT_SECRET")
+        let valid_id = !id.is_empty() && !id.eq_ignore_ascii_case("YOUR_CLIENT_ID");
+        if !valid_id {
+            return false;
+        }
+        if self.provider.requires_client_secret() {
+            !secret.is_empty() && !secret.eq_ignore_ascii_case("YOUR_CLIENT_SECRET")
+        } else {
+            true
+        }
+    }
+
+    pub fn auth_url(&self) -> String {
+        self.provider.auth_url_for_tenant(self.tenant_id.as_deref())
+    }
+
+    pub fn token_url(&self) -> String {
+        self.provider
+            .token_url_for_tenant(self.tenant_id.as_deref())
     }
 
     /// Resolve Google OAuth credentials from runtime environment variables:
@@ -212,6 +229,7 @@ impl OAuthSection {
                 provider: OAuthProvider::Gmail,
                 credentials_file: None,
                 redirect_uri: env_non_empty("ZEM_GOOGLE_REDIRECT_URI"),
+                tenant_id: None,
             };
             if section.is_configured() {
                 return Some(section);
@@ -227,6 +245,7 @@ impl OAuthSection {
                     provider: OAuthProvider::Gmail,
                     credentials_file: Some(json_path),
                     redirect_uri: creds.redirect_uri,
+                    tenant_id: None,
                 };
                 if section.is_configured() {
                     return Some(section);
@@ -252,8 +271,63 @@ impl OAuthSection {
             provider: OAuthProvider::Gmail,
             credentials_file: None,
             redirect_uri,
+            tenant_id: None,
         };
         section.is_configured().then_some(section)
+    }
+
+    /// Resolve Microsoft 365 / Entra ID OAuth credentials from runtime environment variables:
+    /// - `ZEM_MICROSOFT_CLIENT_ID` (+ optional `ZEM_MICROSOFT_CLIENT_SECRET`, `ZEM_MICROSOFT_TENANT_ID`, `ZEM_MICROSOFT_REDIRECT_URI`)
+    pub fn from_microsoft_env() -> Option<Self> {
+        let env_non_empty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        let client_id = env_non_empty("ZEM_MICROSOFT_CLIENT_ID")?;
+        let section = Self {
+            client_id,
+            client_secret: env_non_empty("ZEM_MICROSOFT_CLIENT_SECRET").unwrap_or_default(),
+            provider: OAuthProvider::Microsoft,
+            credentials_file: None,
+            redirect_uri: env_non_empty("ZEM_MICROSOFT_REDIRECT_URI"),
+            tenant_id: env_non_empty("ZEM_MICROSOFT_TENANT_ID"),
+        };
+        section.is_configured().then_some(section)
+    }
+
+    /// Resolve compile-time built-in Microsoft 365 OAuth credentials embedded by `build.rs`.
+    pub fn from_microsoft_builtin() -> Option<Self> {
+        let client_id = option_env!("ZEM_BUILTIN_MICROSOFT_CLIENT_ID")?.trim();
+        let client_secret = option_env!("ZEM_BUILTIN_MICROSOFT_CLIENT_SECRET")
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let redirect_uri = option_env!("ZEM_BUILTIN_MICROSOFT_REDIRECT_URI")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let tenant_id = option_env!("ZEM_BUILTIN_MICROSOFT_TENANT_ID")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let section = Self {
+            client_id: client_id.to_string(),
+            client_secret,
+            provider: OAuthProvider::Microsoft,
+            credentials_file: None,
+            redirect_uri,
+            tenant_id,
+        };
+        section.is_configured().then_some(section)
+    }
+
+    /// Resolve Microsoft 365 OAuth defaults from env or compile-time built-in.
+    pub fn resolve_microsoft_default() -> Option<Self> {
+        Self::from_microsoft_env().or_else(Self::from_microsoft_builtin)
     }
 }
 
@@ -375,23 +449,20 @@ impl Config {
             provider: OAuthProvider::Gmail,
             credentials_file: Some(path.display().to_string()),
             redirect_uri: creds.redirect_uri,
+            tenant_id: None,
         });
 
-        // Ensure Gmail IMAP/SMTP defaults if still empty
-        if self.imap.host.trim().is_empty() {
-            self.imap.host = "imap.gmail.com".into();
-            self.imap.port = 993;
-            self.imap.encryption = EncryptionMode::Tls;
-        }
-        if self.smtp.is_none() {
-            self.smtp = Some(SmtpSection {
-                host: "smtp.gmail.com".into(),
-                port: 587,
-                encryption: EncryptionMode::Starttls,
-                login: self.account.email.clone(),
-                password_command: None,
-            });
-        }
+        // Ensure Gmail IMAP/SMTP defaults
+        self.imap.host = "imap.gmail.com".into();
+        self.imap.port = 993;
+        self.imap.encryption = EncryptionMode::Tls;
+        self.smtp = Some(SmtpSection {
+            host: "smtp.gmail.com".into(),
+            port: 587,
+            encryption: EncryptionMode::Starttls,
+            login: self.account.email.clone(),
+            password_command: None,
+        });
 
         self.save()?;
 
@@ -401,6 +472,89 @@ impl Config {
             creds.client_id
         };
         Ok(short_id)
+    }
+
+    /// Configure Microsoft 365 / Exchange Online OAuth 2.0 (XOAUTH2) with Outlook IMAP/SMTP defaults.
+    pub fn apply_microsoft_oauth(
+        &mut self,
+        client_id: &str,
+        tenant_id: Option<&str>,
+        email_hint: Option<&str>,
+    ) -> Result<(), String> {
+        let id = client_id.trim();
+        if id.is_empty() || id.eq_ignore_ascii_case("YOUR_CLIENT_ID") {
+            return Err("Microsoft Application (Client) ID is required.".into());
+        }
+        let tenant = tenant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        self.oauth = Some(OAuthSection {
+            client_id: id.to_string(),
+            client_secret: String::new(),
+            provider: OAuthProvider::Microsoft,
+            credentials_file: None,
+            redirect_uri: None,
+            tenant_id: tenant,
+        });
+
+        let (imap_host, imap_port, imap_enc) = MailProviderPreset::Outlook.imap_defaults();
+        let (smtp_host, smtp_port, smtp_enc) = MailProviderPreset::Outlook.smtp_defaults();
+        self.imap.host = imap_host.to_string();
+        self.imap.port = imap_port;
+        self.imap.encryption = imap_enc;
+        self.smtp = Some(SmtpSection {
+            host: smtp_host.to_string(),
+            port: smtp_port,
+            encryption: smtp_enc,
+            login: self.account.email.clone(),
+            password_command: None,
+        });
+
+        if let Some(hint) = email_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.contains('@'))
+        {
+            self.apply_account_email(hint);
+        }
+        Ok(())
+    }
+
+    /// Ensure Google OAuth and Gmail IMAP/SMTP server settings are active.
+    pub fn ensure_google_oauth(&mut self) -> bool {
+        let already_google = self
+            .oauth
+            .as_ref()
+            .map(|o| o.provider == OAuthProvider::Gmail && o.is_configured())
+            .unwrap_or(false);
+
+        if !already_google {
+            self.oauth = None;
+            self.resolve_oauth_defaults();
+        }
+
+        let ok = self
+            .oauth
+            .as_ref()
+            .map(|o| o.provider == OAuthProvider::Gmail && o.is_configured())
+            .unwrap_or(false);
+
+        if ok {
+            let (imap_host, imap_port, imap_enc) = MailProviderPreset::Gmail.imap_defaults();
+            let (smtp_host, smtp_port, smtp_enc) = MailProviderPreset::Gmail.smtp_defaults();
+            self.imap.host = imap_host.to_string();
+            self.imap.port = imap_port;
+            self.imap.encryption = imap_enc;
+            self.smtp = Some(SmtpSection {
+                host: smtp_host.to_string(),
+                port: smtp_port,
+                encryption: smtp_enc,
+                login: self.account.email.clone(),
+                password_command: None,
+            });
+        }
+        ok
     }
 
     /// Returns true if an actual account email (not blank or the placeholder) is configured.
@@ -542,6 +696,7 @@ impl Config {
                     provider: OAuthProvider::Gmail,
                     credentials_file: Some(json_path.display().to_string()),
                     redirect_uri: creds.redirect_uri,
+                    tenant_id: None,
                 });
                 let _ = self.save();
                 return;
@@ -570,6 +725,351 @@ fn find_google_json_in_config_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Auto-detected email server and authentication settings for an email address / custom domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedEmailConfig {
+    pub preset: MailProviderPreset,
+    pub provider_label: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_encryption: EncryptionMode,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_encryption: EncryptionMode,
+    pub recommends_oauth: Option<OAuthProvider>,
+    pub note: String,
+}
+
+/// Detect the mail provider and recommended IMAP/SMTP settings from an email domain and its MX hosts.
+pub fn detect_email_provider_from_domain(domain: &str, mx_hosts: &[String]) -> DetectedEmailConfig {
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+
+    // 1. Direct well-known consumer domains
+    if matches!(d.as_str(), "gmail.com" | "googlemail.com") {
+        let (ih, ip, ie) = MailProviderPreset::Gmail.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::Gmail.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Gmail,
+            provider_label: "Gmail".into(),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: Some(OAuthProvider::Gmail),
+            note: "Detected Gmail. Use \"Sign in with Google\" or an App Password.".into(),
+        };
+    }
+
+    if matches!(
+        d.as_str(),
+        "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "office365.com"
+    ) {
+        let (ih, ip, ie) = MailProviderPreset::Outlook.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::Outlook.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Outlook,
+            provider_label: "Microsoft 365 / Outlook".into(),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: Some(OAuthProvider::Microsoft),
+            note: "Detected Outlook / Microsoft 365. Microsoft requires OAuth 2.0 (Sign in with Microsoft).".into(),
+        };
+    }
+
+    if matches!(d.as_str(), "icloud.com" | "me.com" | "mac.com") {
+        let (ih, ip, ie) = MailProviderPreset::ICloud.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::ICloud.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::ICloud,
+            provider_label: "iCloud Mail".into(),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: None,
+            note: "Detected iCloud Mail. Use an Apple app-specific password.".into(),
+        };
+    }
+
+    if matches!(d.as_str(), "fastmail.com" | "fastmail.fm") {
+        let (ih, ip, ie) = MailProviderPreset::Fastmail.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::Fastmail.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Fastmail,
+            provider_label: "Fastmail".into(),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: None,
+            note: "Detected Fastmail. Use a Fastmail app password.".into(),
+        };
+    }
+
+    if matches!(d.as_str(), "yahoo.com" | "ymail.com") {
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Custom,
+            provider_label: "Yahoo Mail".into(),
+            imap_host: "imap.mail.yahoo.com".into(),
+            imap_port: 993,
+            imap_encryption: EncryptionMode::Tls,
+            smtp_host: "smtp.mail.yahoo.com".into(),
+            smtp_port: 465,
+            smtp_encryption: EncryptionMode::Tls,
+            recommends_oauth: None,
+            note: "Detected Yahoo Mail. Use a Yahoo app password.".into(),
+        };
+    }
+
+    if d == "zoho.com" {
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Custom,
+            provider_label: "Zoho Mail".into(),
+            imap_host: "imap.zoho.com".into(),
+            imap_port: 993,
+            imap_encryption: EncryptionMode::Tls,
+            smtp_host: "smtp.zoho.com".into(),
+            smtp_port: 465,
+            smtp_encryption: EncryptionMode::Tls,
+            recommends_oauth: None,
+            note: "Detected Zoho Mail. Use a Zoho app password.".into(),
+        };
+    }
+
+    // 2. Inspect DNS MX records for custom domains (e.g. vossie.net -> Microsoft 365)
+    let lower_mx: Vec<String> = mx_hosts
+        .iter()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+
+    if lower_mx.iter().any(|h| {
+        h.ends_with(".mail.protection.outlook.com")
+            || h.ends_with(".olc.protection.outlook.com")
+            || h.ends_with(".outlook.com")
+            || h.ends_with(".office365.com")
+    }) {
+        let (ih, ip, ie) = MailProviderPreset::Outlook.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::Outlook.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Outlook,
+            provider_label: format!("Microsoft 365 ({d})"),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: Some(OAuthProvider::Microsoft),
+            note: format!(
+                "{d} is hosted on Microsoft 365. Use \"Sign in with Microsoft\" (Microsoft disables basic IMAP passwords)."
+            ),
+        };
+    }
+
+    if lower_mx.iter().any(|h| {
+        h.ends_with(".google.com")
+            || h.ends_with(".googlemail.com")
+            || h == "smtp.google.com"
+    }) {
+        let (ih, ip, ie) = MailProviderPreset::Gmail.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::Gmail.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Gmail,
+            provider_label: format!("Google Workspace ({d})"),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: Some(OAuthProvider::Gmail),
+            note: format!(
+                "{d} is hosted on Google Workspace. Use \"Sign in with Google\" or an App Password."
+            ),
+        };
+    }
+
+    if lower_mx.iter().any(|h| h.ends_with(".icloud.com")) {
+        let (ih, ip, ie) = MailProviderPreset::ICloud.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::ICloud.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::ICloud,
+            provider_label: format!("iCloud Custom Domain ({d})"),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: None,
+            note: format!("{d} uses iCloud Mail. Enter your Apple ID and app-specific password."),
+        };
+    }
+
+    if lower_mx.iter().any(|h| h.ends_with(".messagingengine.com")) {
+        let (ih, ip, ie) = MailProviderPreset::Fastmail.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::Fastmail.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Fastmail,
+            provider_label: format!("Fastmail ({d})"),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: None,
+            note: format!("{d} is hosted on Fastmail. Enter your Fastmail app password."),
+        };
+    }
+
+    if lower_mx.iter().any(|h| h.ends_with(".protonmail.ch")) {
+        let (ih, ip, ie) = MailProviderPreset::ProtonBridge.imap_defaults();
+        let (sh, sp, se) = MailProviderPreset::ProtonBridge.smtp_defaults();
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::ProtonBridge,
+            provider_label: format!("Proton Mail ({d})"),
+            imap_host: ih.into(),
+            imap_port: ip,
+            imap_encryption: ie,
+            smtp_host: sh.into(),
+            smtp_port: sp,
+            smtp_encryption: se,
+            recommends_oauth: None,
+            note: format!("{d} uses Proton Mail. Run Proton Mail Bridge and enter the Bridge password."),
+        };
+    }
+
+    if lower_mx
+        .iter()
+        .any(|h| h.ends_with(".zoho.com") || h.ends_with(".zoho.eu") || h.ends_with(".zoho.in"))
+    {
+        let suffix = if lower_mx.iter().any(|h| h.ends_with(".zoho.eu")) {
+            "zoho.eu"
+        } else if lower_mx.iter().any(|h| h.ends_with(".zoho.in")) {
+            "zoho.in"
+        } else {
+            "zoho.com"
+        };
+        return DetectedEmailConfig {
+            preset: MailProviderPreset::Custom,
+            provider_label: format!("Zoho Mail ({d})"),
+            imap_host: format!("imap.{suffix}"),
+            imap_port: 993,
+            imap_encryption: EncryptionMode::Tls,
+            smtp_host: format!("smtp.{suffix}"),
+            smtp_port: 465,
+            smtp_encryption: EncryptionMode::Tls,
+            recommends_oauth: None,
+            note: format!("{d} is hosted on Zoho Mail. Enter your Zoho app password."),
+        };
+    }
+
+    // 3. Generic custom IMAP/SMTP domain fallback
+    let imap_guess = if d.is_empty() {
+        String::new()
+    } else {
+        format!("mail.{d}")
+    };
+    let smtp_guess = if d.is_empty() {
+        String::new()
+    } else {
+        format!("mail.{d}")
+    };
+    DetectedEmailConfig {
+        preset: MailProviderPreset::Custom,
+        provider_label: if d.is_empty() {
+            "Custom IMAP/SMTP".into()
+        } else {
+            format!("Custom ({d})")
+        },
+        imap_host: imap_guess,
+        imap_port: 993,
+        imap_encryption: EncryptionMode::Tls,
+        smtp_host: smtp_guess,
+        smtp_port: 587,
+        smtp_encryption: EncryptionMode::Starttls,
+        recommends_oauth: None,
+        note: format!(
+            "Custom domain ({d}). Verify the IMAP/SMTP hosts & ports with your email provider."
+        ),
+    }
+}
+
+/// Query DNS MX records for a domain via Cloudflare DNS-over-HTTPS (works cross-platform).
+pub async fn lookup_mx_records(domain: &str) -> Vec<String> {
+    let domain = domain.trim().trim_end_matches('.');
+    if domain.is_empty() || !domain.contains('.') {
+        return Vec::new();
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let url = format!(
+        "https://cloudflare-dns.com/dns-query?name={}&type=MX",
+        url::form_urlencoded::byte_serialize(domain.as_bytes()).collect::<String>()
+    );
+    let resp = match client
+        .get(&url)
+        .header("Accept", "application/dns-json")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Vec::new(),
+    };
+    let json: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let Some(answers) = json.get("Answer").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut hosts = Vec::new();
+    for ans in answers {
+        // MX record type is 15; data format is "<priority> <exchange>."
+        if let Some(data) = ans.get("data").and_then(|v| v.as_str()) {
+            let host = data
+                .split_whitespace()
+                .last()
+                .unwrap_or(data)
+                .trim_end_matches('.');
+            if !host.is_empty() {
+                hosts.push(host.to_string());
+            }
+        }
+    }
+    hosts
+}
+
+/// Auto-detect mail server settings for an email address (performs DNS MX lookup for custom domains).
+pub async fn detect_email_provider(email: &str) -> Result<DetectedEmailConfig, String> {
+    let trimmed = email.trim();
+    let Some((_, domain)) = trimmed.split_once('@') else {
+        return Err("Enter a valid email address (e.g. user@domain.com) first.".into());
+    };
+    let domain = domain.trim();
+    if domain.is_empty() || !domain.contains('.') {
+        return Err("Enter a valid email domain first.".into());
+    }
+    let mx_hosts = lookup_mx_records(domain).await;
+    Ok(detect_email_provider_from_domain(domain, &mx_hosts))
 }
 
 const DEFAULT_CONFIG: &str = r#"[account]

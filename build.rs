@@ -8,6 +8,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ZEM_GOOGLE_CLIENT_SECRET");
     println!("cargo:rerun-if-env-changed=ZEM_GOOGLE_REDIRECT_URI");
     println!("cargo:rerun-if-env-changed=ZEM_GOOGLE_OAUTH_JSON");
+    println!("cargo:rerun-if-env-changed=ZEM_MICROSOFT_CLIENT_ID");
+    println!("cargo:rerun-if-env-changed=ZEM_MICROSOFT_CLIENT_SECRET");
+    println!("cargo:rerun-if-env-changed=ZEM_MICROSOFT_TENANT_ID");
+    println!("cargo:rerun-if-env-changed=ZEM_MICROSOFT_REDIRECT_URI");
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // GPUI's unoptimized dev builds exceed Windows' 1 MB default main-thread stack.
@@ -15,6 +19,7 @@ fn main() {
     }
 
     embed_builtin_google_oauth();
+    embed_builtin_microsoft_oauth();
 }
 
 /// Optionally embed default Google Desktop OAuth credentials at compile time so
@@ -66,6 +71,34 @@ fn embed_builtin_google_oauth() {
             println!("cargo:rustc-env=ZEM_BUILTIN_GOOGLE_CLIENT_SECRET={secret}");
             if let Some(uri) = redirect_uri {
                 println!("cargo:rustc-env=ZEM_BUILTIN_GOOGLE_REDIRECT_URI={uri}");
+            }
+        }
+    }
+}
+
+/// Optionally embed default Microsoft 365 / Entra ID public-client OAuth credentials at compile time.
+fn embed_builtin_microsoft_oauth() {
+    let dotenv = load_dotenv(Path::new(".env"));
+
+    let get_var = |key: &str| -> Option<String> {
+        std::env::var(key)
+            .ok()
+            .or_else(|| dotenv.get(key).cloned())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+
+    if let Some(id) = get_var("ZEM_MICROSOFT_CLIENT_ID") {
+        if !id.eq_ignore_ascii_case("YOUR_CLIENT_ID") {
+            println!("cargo:rustc-env=ZEM_BUILTIN_MICROSOFT_CLIENT_ID={id}");
+            if let Some(secret) = get_var("ZEM_MICROSOFT_CLIENT_SECRET") {
+                println!("cargo:rustc-env=ZEM_BUILTIN_MICROSOFT_CLIENT_SECRET={secret}");
+            }
+            if let Some(tenant) = get_var("ZEM_MICROSOFT_TENANT_ID") {
+                println!("cargo:rustc-env=ZEM_BUILTIN_MICROSOFT_TENANT_ID={tenant}");
+            }
+            if let Some(uri) = get_var("ZEM_MICROSOFT_REDIRECT_URI") {
+                println!("cargo:rustc-env=ZEM_BUILTIN_MICROSOFT_REDIRECT_URI={uri}");
             }
         }
     }

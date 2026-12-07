@@ -37,6 +37,7 @@ fn test_config() -> Config {
             provider: OAuthProvider::Gmail,
             credentials_file: None,
             redirect_uri: None,
+            tenant_id: None,
         }),
         preferences: Default::default(),
     }

@@ -32,7 +32,9 @@ impl AuthService {
         let client_secret = oauth_cfg.client_secret.clone();
         let provider = oauth_cfg.provider.clone();
         let redirect_uri = oauth_cfg.redirect_uri.clone();
+        let tenant_id = oauth_cfg.tenant_id.clone();
         let email = config.account.email.clone();
+        let login_hint = email.clone();
 
         let (event_tx, event_rx) = flume::unbounded::<AuthEvent>();
 
@@ -48,6 +50,8 @@ impl AuthService {
                     &client_secret,
                     &provider,
                     redirect_uri.as_deref(),
+                    tenant_id.as_deref(),
+                    Some(login_hint.as_str()),
                     &event_tx,
                 )
                 .await

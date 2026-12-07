@@ -128,6 +128,7 @@ fn test_config_apply_account_email_updates_name_and_logins_on_switch() {
             provider: OAuthProvider::Gmail,
             credentials_file: None,
             redirect_uri: None,
+            tenant_id: None,
         }),
         preferences: Default::default(),
     };
@@ -172,6 +173,7 @@ fn test_config_clear_account_fields_preserves_oauth_and_servers() {
             provider: OAuthProvider::Gmail,
             credentials_file: None,
             redirect_uri: None,
+            tenant_id: None,
         }),
         preferences: Default::default(),
     };
@@ -390,6 +392,7 @@ fn test_oauth_env_and_json_resolution_and_precedence() {
         provider: OAuthProvider::Gmail,
         credentials_file: None,
         redirect_uri: None,
+        tenant_id: None,
     }));
     cfg.resolve_oauth_defaults();
     let oauth = cfg.oauth.as_ref().expect("env oauth should populate");
@@ -404,6 +407,7 @@ fn test_oauth_env_and_json_resolution_and_precedence() {
         provider: OAuthProvider::Gmail,
         credentials_file: None,
         redirect_uri: None,
+        tenant_id: None,
     }));
     explicit_cfg.resolve_oauth_defaults();
     assert_eq!(explicit_cfg.oauth.as_ref().unwrap().client_id, "explicit-id");
@@ -437,4 +441,109 @@ fn test_oauth_env_and_json_resolution_and_precedence() {
     unsafe {
         std::env::remove_var("ZEM_GOOGLE_OAUTH_JSON");
     }
+}
+
+#[test]
+fn test_microsoft_oauth_public_client_and_tenant_urls() {
+    use zem::auth::oauth::extract_email_from_jwt;
+    use zem::auth::provider::OAuthProvider;
+    use zem::config::{AccountSection, Config, EncryptionMode, ImapSection, OAuthSection};
+
+    // Public-client Microsoft OAuth is valid without a client_secret
+    let ms = OAuthSection {
+        client_id: "11111111-2222-3333-4444-555555555555".into(),
+        client_secret: String::new(),
+        provider: OAuthProvider::Microsoft,
+        credentials_file: None,
+        redirect_uri: None,
+        tenant_id: Some("vossie.net".into()),
+    };
+    assert!(ms.is_configured());
+    assert_eq!(
+        ms.auth_url(),
+        "https://login.microsoftonline.com/vossie.net/oauth2/v2.0/authorize"
+    );
+    assert_eq!(
+        ms.token_url(),
+        "https://login.microsoftonline.com/vossie.net/oauth2/v2.0/token"
+    );
+
+    // Config::apply_microsoft_oauth sets Outlook IMAP/SMTP defaults and email hint
+    let mut cfg = Config {
+        account: AccountSection {
+            name: "Your Name".into(),
+            email: "you@example.com".into(),
+            folder_aliases: Default::default(),
+        },
+        imap: ImapSection {
+            host: "imap.gmail.com".into(),
+            port: 993,
+            encryption: EncryptionMode::Tls,
+            login: "you@example.com".into(),
+            password_command: None,
+        },
+        smtp: None,
+        oauth: None,
+        preferences: Default::default(),
+    };
+    cfg.apply_microsoft_oauth(
+        "11111111-2222-3333-4444-555555555555",
+        None,
+        Some("EDUV4938538@vossie.net"),
+    )
+    .expect("apply_microsoft_oauth should succeed");
+    assert_eq!(cfg.imap.host, "outlook.office365.com");
+    assert_eq!(cfg.imap.port, 993);
+    assert_eq!(cfg.smtp.as_ref().unwrap().host, "smtp.office365.com");
+    assert_eq!(cfg.smtp.as_ref().unwrap().port, 587);
+    assert_eq!(cfg.account.email, "EDUV4938538@vossie.net");
+    assert_eq!(cfg.oauth.as_ref().unwrap().provider, OAuthProvider::Microsoft);
+    assert_eq!(
+        cfg.oauth.as_ref().unwrap().auth_url(),
+        "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+    );
+
+    // JWT id_token email extraction (Microsoft preferred_username)
+    use base64::Engine;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"preferred_username":"EDUV4938538@vossie.net","name":"Luke"}"#);
+    let fake_jwt = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig");
+    assert_eq!(
+        extract_email_from_jwt(&fake_jwt).as_deref(),
+        Some("EDUV4938538@vossie.net")
+    );
+}
+
+#[test]
+fn test_detect_email_provider_custom_domains_via_mx() {
+    use zem::auth::provider::OAuthProvider;
+    use zem::config::{detect_email_provider_from_domain, MailProviderPreset};
+
+    // Custom domain hosted on Microsoft 365 (like vossie.net)
+    let vossie = detect_email_provider_from_domain(
+        "vossie.net",
+        &["vossie-net.mail.protection.outlook.com.".into()],
+    );
+    assert_eq!(vossie.preset, MailProviderPreset::Outlook);
+    assert_eq!(vossie.imap_host, "outlook.office365.com");
+    assert_eq!(vossie.smtp_host, "smtp.office365.com");
+    assert_eq!(vossie.recommends_oauth, Some(OAuthProvider::Microsoft));
+
+    // Custom domain hosted on Google Workspace
+    let gsuite = detect_email_provider_from_domain(
+        "acme.dev",
+        &["aspmx.l.google.com".into()],
+    );
+    assert_eq!(gsuite.preset, MailProviderPreset::Gmail);
+    assert_eq!(gsuite.imap_host, "imap.gmail.com");
+    assert_eq!(gsuite.recommends_oauth, Some(OAuthProvider::Gmail));
+
+    // Custom domain with self-hosted mail server
+    let self_hosted = detect_email_provider_from_domain(
+        "myserver.org",
+        &["mail.myserver.org".into()],
+    );
+    assert_eq!(self_hosted.preset, MailProviderPreset::Custom);
+    assert_eq!(self_hosted.imap_host, "mail.myserver.org");
+    assert_eq!(self_hosted.recommends_oauth, None);
 }

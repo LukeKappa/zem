@@ -2751,6 +2751,46 @@ impl Workspace {
         password: String,
         cx: &mut Context<Self>,
     ) {
+        let imap_enc = if imap_port == 993 {
+            crate::config::EncryptionMode::Tls
+        } else {
+            crate::config::EncryptionMode::Starttls
+        };
+        let smtp_enc = if smtp_port == 465 {
+            crate::config::EncryptionMode::Tls
+        } else {
+            crate::config::EncryptionMode::Starttls
+        };
+        self.configure_imap_smtp_account_full(
+            name,
+            email,
+            String::new(),
+            imap_host,
+            imap_port,
+            imap_enc,
+            smtp_host,
+            smtp_port,
+            smtp_enc,
+            password,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_imap_smtp_account_full(
+        &mut self,
+        name: String,
+        email: String,
+        login: String,
+        imap_host: String,
+        imap_port: u16,
+        imap_encryption: crate::config::EncryptionMode,
+        smtp_host: String,
+        smtp_port: u16,
+        smtp_encryption: crate::config::EncryptionMode,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
         let email_trimmed = email.trim().to_string();
         if email_trimmed.is_empty() || imap_host.trim().is_empty() {
             self.auth_status = Some("Email and IMAP host are required.".into());
@@ -2766,34 +2806,36 @@ impl Workspace {
         } else {
             name.trim().to_string()
         };
+        let login_trimmed = if login.trim().is_empty() {
+            email_trimmed.clone()
+        } else {
+            login.trim().to_string()
+        };
+        // Switching to password-based IMAP/SMTP: clear [oauth] so the backend uses the keyring password.
+        self.config.oauth = None;
         self.config.account.name = name_trimmed;
         self.config.account.email = email_trimmed.clone();
         self.config.imap.host = imap_host.trim().to_string();
         self.config.imap.port = imap_port;
-        self.config.imap.login = email_trimmed.clone();
-        self.config.imap.encryption = if imap_port == 993 {
-            crate::config::EncryptionMode::Tls
-        } else {
-            crate::config::EncryptionMode::Starttls
-        };
+        self.config.imap.login = login_trimmed.clone();
+        self.config.imap.encryption = imap_encryption;
         if !smtp_host.trim().is_empty() {
             self.config.smtp = Some(crate::config::SmtpSection {
                 host: smtp_host.trim().to_string(),
                 port: smtp_port,
-                encryption: if smtp_port == 465 {
-                    crate::config::EncryptionMode::Tls
-                } else {
-                    crate::config::EncryptionMode::Starttls
-                },
-                login: email_trimmed.clone(),
+                encryption: smtp_encryption,
+                login: login_trimmed.clone(),
                 password_command: None,
             });
         }
         if !password.is_empty() {
-            if let Err(err) = crate::auth::token_store::save_password(&email_trimmed, &password) {
+            if let Err(err) = crate::auth::token_store::save_password(&login_trimmed, &password) {
                 self.auth_status = Some(format!("Failed to save password to keyring: {err}"));
                 cx.notify();
                 return;
+            }
+            if !login_trimmed.eq_ignore_ascii_case(&email_trimmed) {
+                let _ = crate::auth::token_store::save_password(&email_trimmed, &password);
             }
         }
         if self.persist_config {
@@ -2881,12 +2923,82 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.launch_configured_oauth(cx);
+    }
+
+    pub fn start_google_oauth_signin(&mut self, cx: &mut Context<Self>) {
+        if !self.config.ensure_google_oauth() {
+            self.auth_status = Some(
+                "Google OAuth credentials not configured yet. Click \"Import Google OAuth JSON…\"."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.persist_config {
+            let _ = self.config.save();
+        }
+        self.launch_configured_oauth(cx);
+    }
+
+    pub fn start_microsoft_oauth_signin(
+        &mut self,
+        client_id: String,
+        tenant_id: String,
+        email_hint: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut resolved_id = client_id.trim().to_string();
+        let mut resolved_tenant = tenant_id.trim().to_string();
+
+        if resolved_id.is_empty() {
+            if let Some(existing) = self
+                .config
+                .oauth
+                .as_ref()
+                .filter(|o| o.provider == crate::auth::provider::OAuthProvider::Microsoft && o.is_configured())
+            {
+                resolved_id = existing.client_id.clone();
+                if resolved_tenant.is_empty() {
+                    resolved_tenant = existing.tenant_id.clone().unwrap_or_default();
+                }
+            } else if let Some(default_ms) = crate::config::OAuthSection::resolve_microsoft_default() {
+                resolved_id = default_ms.client_id;
+                if resolved_tenant.is_empty() {
+                    resolved_tenant = default_ms.tenant_id.unwrap_or_default();
+                }
+            }
+        }
+
+        if let Err(err) = self.config.apply_microsoft_oauth(
+            &resolved_id,
+            (!resolved_tenant.is_empty()).then_some(resolved_tenant.as_str()),
+            (!email_hint.trim().is_empty()).then_some(email_hint.trim()),
+        ) {
+            self.auth_status = Some(err);
+            cx.notify();
+            return;
+        }
+
+        if self.persist_config {
+            let _ = self.config.save();
+        }
+        self.launch_configured_oauth(cx);
+    }
+
+    fn launch_configured_oauth(&mut self, cx: &mut Context<Self>) {
+        let provider_name = self
+            .config
+            .oauth
+            .as_ref()
+            .map(|o| o.provider.display_name())
+            .unwrap_or("OAuth");
 
         match AuthService::start(&self.config) {
             Some(auth) => {
                 self.oauth_in_progress = true;
                 self.last_error = None;
-                self.auth_status = Some("Opening browser for Google sign-in…".into());
+                self.auth_status = Some(format!("Opening browser for {provider_name} sign-in…"));
                 let rx = auth.event_rx;
                 cx.spawn(async move |this, cx| {
                     while let Ok(ev) = rx.recv_async().await {
@@ -2902,7 +3014,7 @@ impl Workspace {
             }
             None => {
                 self.auth_status =
-                    Some("No [oauth] section configured. Import your Google OAuth JSON above.".into());
+                    Some("No [oauth] section configured. Configure Google or Microsoft OAuth above.".into());
             }
         }
         cx.notify();

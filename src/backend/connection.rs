@@ -35,13 +35,18 @@ pub fn build_account_config(config: &Config) -> Arc<LibAccountConfig> {
 /// Determine the IMAP auth config — OAuth if tokens provided, otherwise keyring password or password_command.
 /// Takes pre-loaded tokens to avoid calling keyring inside an async runtime.
 fn build_imap_auth(config: &Config, login: &str, tokens: Option<&Tokens>) -> ImapAuthConfig {
-    if let (Some(oauth_cfg), Some(tokens)) = (&config.oauth, tokens) {
+    if let (Some(oauth_cfg), Some(tokens)) = (
+        config.oauth.as_ref().filter(|o| o.is_configured()),
+        tokens,
+    ) {
+        let client_secret = (!oauth_cfg.client_secret.trim().is_empty())
+            .then(|| Secret::new_raw(oauth_cfg.client_secret.clone()));
         return ImapAuthConfig::OAuth2(OAuth2Config {
             method: OAuth2Method::XOAuth2,
             client_id: oauth_cfg.client_id.clone(),
-            client_secret: Some(Secret::new_raw(oauth_cfg.client_secret.clone())),
-            auth_url: oauth_cfg.provider.auth_url().to_string(),
-            token_url: oauth_cfg.provider.token_url().to_string(),
+            client_secret,
+            auth_url: oauth_cfg.auth_url(),
+            token_url: oauth_cfg.token_url(),
             access_token: Secret::new_raw(tokens.access_token.clone()),
             refresh_token: Secret::new_raw(
                 tokens.refresh_token.clone().unwrap_or_default(),
@@ -74,13 +79,18 @@ fn build_smtp_auth(
     smtp_password_cmd: &Option<String>,
     tokens: Option<&Tokens>,
 ) -> SmtpAuthConfig {
-    if let (Some(oauth_cfg), Some(tokens)) = (&config.oauth, tokens) {
+    if let (Some(oauth_cfg), Some(tokens)) = (
+        config.oauth.as_ref().filter(|o| o.is_configured()),
+        tokens,
+    ) {
+        let client_secret = (!oauth_cfg.client_secret.trim().is_empty())
+            .then(|| Secret::new_raw(oauth_cfg.client_secret.clone()));
         return SmtpAuthConfig::OAuth2(OAuth2Config {
             method: OAuth2Method::XOAuth2,
             client_id: oauth_cfg.client_id.clone(),
-            client_secret: Some(Secret::new_raw(oauth_cfg.client_secret.clone())),
-            auth_url: oauth_cfg.provider.auth_url().to_string(),
-            token_url: oauth_cfg.provider.token_url().to_string(),
+            client_secret,
+            auth_url: oauth_cfg.auth_url(),
+            token_url: oauth_cfg.token_url(),
             access_token: Secret::new_raw(tokens.access_token.clone()),
             refresh_token: Secret::new_raw(
                 tokens.refresh_token.clone().unwrap_or_default(),
@@ -110,10 +120,14 @@ pub fn build_imap_context(
     account_config: Arc<LibAccountConfig>,
     tokens: Option<&Tokens>,
 ) -> (ImapContextBuilder, Arc<LibAccountConfig>) {
-    // Use OAuth email for login if available (from tokens), otherwise config login
-    let login = tokens
-        .and_then(|t| t.email.clone())
-        .unwrap_or_else(|| config.imap.login.clone());
+    // Use OAuth email for login if OAuth is active and tokens carry an email, otherwise config login
+    let login = if config.has_valid_oauth() {
+        tokens
+            .and_then(|t| t.email.clone())
+            .unwrap_or_else(|| config.imap.login.clone())
+    } else {
+        config.imap.login.clone()
+    };
 
     let imap_config = Arc::new(LibImapConfig {
         host: config.imap.host.clone(),
@@ -139,10 +153,14 @@ pub async fn build_smtp_backend(
 ) -> Option<Backend<SmtpContextSync>> {
     let smtp_cfg = config.smtp.as_ref()?;
 
-    // Use OAuth email for login if available, otherwise config login
-    let login = tokens
-        .and_then(|t| t.email.clone())
-        .unwrap_or_else(|| smtp_cfg.login.clone());
+    // Use OAuth email for login if OAuth is active, otherwise config login
+    let login = if config.has_valid_oauth() {
+        tokens
+            .and_then(|t| t.email.clone())
+            .unwrap_or_else(|| smtp_cfg.login.clone())
+    } else {
+        smtp_cfg.login.clone()
+    };
 
     let smtp_config = Arc::new(LibSmtpConfig {
         host: smtp_cfg.host.clone(),
@@ -159,12 +177,16 @@ pub async fn build_smtp_backend(
         Err(first_err) => {
             // `email-lib` SMTP does not auto-refresh expired OAuth2 access tokens on 535,
             // so refresh once via our OAuth helper and retry if a refresh_token is available.
-            if let (Some(oauth_cfg), Some(tok)) = (&config.oauth, tokens) {
+            if let (Some(oauth_cfg), Some(tok)) = (
+                config.oauth.as_ref().filter(|o| o.is_configured()),
+                tokens,
+            ) {
                 if let Some(refresh_tok) = tok.refresh_token.as_deref().filter(|s| !s.is_empty()) {
-                    if let Ok(refreshed) = crate::auth::oauth::refresh_access_token(
+                    if let Ok(refreshed) = crate::auth::oauth::refresh_access_token_with_tenant(
                         &oauth_cfg.client_id,
                         &oauth_cfg.client_secret,
                         &oauth_cfg.provider,
+                        oauth_cfg.tenant_id.as_deref(),
                         refresh_tok,
                         tok.email.clone().or_else(|| Some(login.clone())),
                     )

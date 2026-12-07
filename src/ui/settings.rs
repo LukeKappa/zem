@@ -2,7 +2,8 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_component::input::{Input, InputState};
 
-use crate::config::{Config, MailProviderPreset};
+use crate::auth::provider::OAuthProvider;
+use crate::config::{Config, EncryptionMode, MailProviderPreset, OAuthSection};
 
 use crate::backend::types::{DisplayDensity, InboxLayout, ReadingPaneMode};
 
@@ -46,17 +47,26 @@ pub struct SettingsView {
     workspace: Entity<Workspace>,
     scroll_handle: ScrollHandle,
     imap_form_open: bool,
+    ms_form_open: bool,
+    detecting_email: bool,
+    detect_status: Option<String>,
+    imap_encryption: EncryptionMode,
+    smtp_encryption: EncryptionMode,
     sig_input: Entity<InputState>,
     vac_subject_input: Entity<InputState>,
     vac_body_input: Entity<InputState>,
     new_label_input: Entity<InputState>,
     acct_name_input: Entity<InputState>,
     acct_email_input: Entity<InputState>,
+    acct_login_input: Entity<InputState>,
     imap_host_input: Entity<InputState>,
     imap_port_input: Entity<InputState>,
     smtp_host_input: Entity<InputState>,
     smtp_port_input: Entity<InputState>,
     acct_password_input: Entity<InputState>,
+    ms_client_id_input: Entity<InputState>,
+    ms_tenant_input: Entity<InputState>,
+    ms_email_hint_input: Entity<InputState>,
 }
 
 impl SettingsView {
@@ -138,26 +148,82 @@ impl SettingsView {
             s.set_value(port.to_string(), window, cx);
             s
         });
+        let acct_login_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Username / Login (optional, defaults to email)");
+            if !cfg.imap.login.is_empty() && !cfg.imap.login.eq_ignore_ascii_case(&cfg.account.email)
+            {
+                s.set_value(cfg.imap.login.clone(), window, cx);
+            }
+            s
+        });
         let acct_password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("App password (stored in OS keyring)")
+                .placeholder("Password or App Password (stored in OS keyring)")
         });
+        let existing_ms = cfg
+            .oauth
+            .as_ref()
+            .filter(|o| o.provider == OAuthProvider::Microsoft && o.is_configured())
+            .cloned()
+            .or_else(OAuthSection::resolve_microsoft_default);
+        let ms_client_id_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Microsoft Application (Client) ID (or set ZEM_MICROSOFT_CLIENT_ID)");
+            if let Some(ref ms) = existing_ms {
+                s.set_value(ms.client_id.clone(), window, cx);
+            }
+            s
+        });
+        let ms_tenant_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Tenant ID or domain (optional, default: common)");
+            if let Some(ref ms) = existing_ms {
+                if let Some(ref tenant) = ms.tenant_id {
+                    s.set_value(tenant.clone(), window, cx);
+                }
+            }
+            s
+        });
+        let ms_email_hint_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Microsoft 365 email (e.g. user@vossie.net)");
+            if cfg.has_account() {
+                s.set_value(cfg.account.email.clone(), window, cx);
+            }
+            s
+        });
+        let imap_encryption = cfg.imap.encryption.clone();
+        let smtp_encryption = cfg
+            .smtp
+            .as_ref()
+            .map(|s| s.encryption.clone())
+            .unwrap_or(EncryptionMode::Starttls);
         Self {
             workspace,
             scroll_handle: ScrollHandle::new(),
             imap_form_open: false,
+            ms_form_open: false,
+            detecting_email: false,
+            detect_status: None,
+            imap_encryption,
+            smtp_encryption,
             sig_input,
             vac_subject_input,
             vac_body_input,
             new_label_input,
             acct_name_input,
             acct_email_input,
+            acct_login_input,
             imap_host_input,
             imap_port_input,
             smtp_host_input,
             smtp_port_input,
             acct_password_input,
+            ms_client_id_input,
+            ms_tenant_input,
+            ms_email_hint_input,
         }
     }
 
@@ -486,10 +552,10 @@ impl Render for SettingsView {
                 } else {
                     o.client_id.clone()
                 };
-                format!("{:?} OAuth ({short_id})", o.provider)
+                format!("{} OAuth ({short_id})", o.provider.display_name())
             }
-            Some(_) => "Not configured — set ZEM_GOOGLE_CLIENT_ID/SECRET, drop client_secret_*.json in config dir, or import below".into(),
-            None => "Not configured (using password command)".into(),
+            Some(_) => "Not configured — sign in with Google, Microsoft 365, or configure IMAP/SMTP below".into(),
+            None => "IMAP / SMTP Password (OS keyring)".into(),
         };
 
         v_flex()
@@ -1225,7 +1291,7 @@ impl Render for SettingsView {
                                             .hover(|s| s.opacity(0.9))
                                             .on_click(move |_, _, cx| {
                                                 ws_oauth.update(cx, |w, cx| {
-                                                    w.start_oauth_signin(cx);
+                                                    w.start_google_oauth_signin(cx);
                                                 });
                                             })
                                             .child(if oauth_in_progress {
@@ -1351,6 +1417,32 @@ impl Render for SettingsView {
 
                                 row.child(
                                     div()
+                                        .id("settings-toggle-ms-form")
+                                        .debug_selector(|| "settings-toggle-ms-form".into())
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .rounded(theme.radius_md)
+                                        .bg(theme.surface_secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .text_color(theme.text_primary)
+                                        .hover(|s| s.bg(theme.nav_selected))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ms_form_open = !this.ms_form_open;
+                                            cx.notify();
+                                        }))
+                                        .child(if self.ms_form_open {
+                                            "Hide Microsoft 365"
+                                        } else {
+                                            "Sign in with Microsoft"
+                                        }),
+                                )
+                                .child(
+                                    div()
                                         .id("settings-toggle-imap-form")
                                         .debug_selector(|| "settings-toggle-imap-form".into())
                                         .h(px(30.))
@@ -1401,7 +1493,104 @@ impl Render for SettingsView {
                                         .child("Open config.toml"),
                                 )
                             })
+                            .when(self.ms_form_open, |this| {
+                                let field_box = |input_el: AnyElement| {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(160.))
+                                        .h(px(30.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(theme.radius_md)
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(input_el)
+                                };
+                                let ms_id = self.ms_client_id_input.clone();
+                                let ms_tenant = self.ms_tenant_input.clone();
+                                let ms_hint = self.ms_email_hint_input.clone();
+                                let ws_ms = self.workspace.clone();
+                                this.child(
+                                    v_flex()
+                                        .id("settings-ms-form")
+                                        .mt(px(12.))
+                                        .pt(px(12.))
+                                        .gap(px(8.))
+                                        .border_t_1()
+                                        .border_color(theme.hairline)
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child("Microsoft 365 / Outlook OAuth 2.0"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
+                                                .child("Works with Outlook.com and custom-domain Microsoft 365 accounts (e.g. university or work emails). Uses public-client PKCE (no client secret needed) with redirect URI http://localhost."),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap(px(8.))
+                                                .child(field_box(Input::new(&self.ms_email_hint_input).appearance(false).into_any_element()))
+                                                .child(field_box(Input::new(&self.ms_tenant_input).appearance(false).into_any_element())),
+                                        )
+                                        .child(field_box(Input::new(&self.ms_client_id_input).appearance(false).into_any_element()))
+                                        .child(
+                                            h_flex()
+                                                .justify_end()
+                                                .child(
+                                                    div()
+                                                        .id("settings-ms-signin-btn")
+                                                        .debug_selector(|| "settings-ms-signin-btn".into())
+                                                        .h(px(30.))
+                                                        .px(px(14.))
+                                                        .rounded(theme.radius_md)
+                                                        .bg(theme.accent)
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.accent_foreground)
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(move |_, _, cx| {
+                                                            let client_id = ms_id.read(cx).value().to_string();
+                                                            let tenant_id = ms_tenant.read(cx).value().to_string();
+                                                            let email_hint = ms_hint.read(cx).value().to_string();
+                                                            ws_ms.update(cx, |w, cx| {
+                                                                w.start_microsoft_oauth_signin(
+                                                                    client_id,
+                                                                    tenant_id,
+                                                                    email_hint,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        })
+                                                        .child(if oauth_in_progress {
+                                                            "Signing in…"
+                                                        } else {
+                                                            "Continue with Microsoft"
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                            })
                             .when(self.imap_form_open, |this| {
+                                let enc_label = |m: &EncryptionMode| match m {
+                                    EncryptionMode::Tls => "TLS",
+                                    EncryptionMode::Starttls => "STARTTLS",
+                                    EncryptionMode::None => "None",
+                                };
+                                let next_enc = |m: &EncryptionMode| match m {
+                                    EncryptionMode::Tls => EncryptionMode::Starttls,
+                                    EncryptionMode::Starttls => EncryptionMode::None,
+                                    EncryptionMode::None => EncryptionMode::Tls,
+                                };
                                 let mut presets_row = h_flex().flex_wrap().gap(px(6.));
                                 for (idx, preset) in MailProviderPreset::ALL.iter().copied().enumerate() {
                                     let ih = self.imap_host_input.clone();
@@ -1422,18 +1611,18 @@ impl Render for SettingsView {
                                             .text_color(theme.text_primary)
                                             .cursor_pointer()
                                             .hover(|s| s.bg(theme.nav_selected))
-                                            .on_click(move |_, window, cx| {
-                                                let (im_h, im_p, _) = preset.imap_defaults();
-                                                let (sm_h, sm_p, _) = preset.smtp_defaults();
-                                                if !im_h.is_empty() {
-                                                    ih.update(cx, |s, cx| s.set_value(im_h, window, cx));
-                                                }
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let (im_h, im_p, im_e) = preset.imap_defaults();
+                                                let (sm_h, sm_p, sm_e) = preset.smtp_defaults();
+                                                ih.update(cx, |s, cx| s.set_value(im_h, window, cx));
                                                 ip.update(cx, |s, cx| s.set_value(im_p.to_string(), window, cx));
-                                                if !sm_h.is_empty() {
-                                                    sh.update(cx, |s, cx| s.set_value(sm_h, window, cx));
-                                                }
+                                                sh.update(cx, |s, cx| s.set_value(sm_h, window, cx));
                                                 sp.update(cx, |s, cx| s.set_value(sm_p.to_string(), window, cx));
-                                            })
+                                                this.imap_encryption = im_e;
+                                                this.smtp_encryption = sm_e;
+                                                this.detect_status = None;
+                                                cx.notify();
+                                            }))
                                             .child(preset.label()),
                                     );
                                 }
@@ -1453,12 +1642,17 @@ impl Render for SettingsView {
                                 };
                                 let n_in = self.acct_name_input.clone();
                                 let e_in = self.acct_email_input.clone();
+                                let l_in = self.acct_login_input.clone();
                                 let ih_in = self.imap_host_input.clone();
                                 let ip_in = self.imap_port_input.clone();
                                 let sh_in = self.smtp_host_input.clone();
                                 let sp_in = self.smtp_port_input.clone();
                                 let pw_in = self.acct_password_input.clone();
                                 let ws_save_acct = self.workspace.clone();
+                                let imap_enc_cur = self.imap_encryption.clone();
+                                let smtp_enc_cur = self.smtp_encryption.clone();
+                                let detect_status = self.detect_status.clone();
+                                let detecting_email = self.detecting_email;
                                 this.child(
                                     v_flex()
                                         .id("settings-imap-form")
@@ -1473,21 +1667,139 @@ impl Render for SettingsView {
                                             h_flex()
                                                 .gap(px(8.))
                                                 .child(field_box(Input::new(&self.acct_name_input).appearance(false).into_any_element()))
-                                                .child(field_box(Input::new(&self.acct_email_input).appearance(false).into_any_element())),
+                                                .child(field_box(Input::new(&self.acct_email_input).appearance(false).into_any_element()))
+                                                .child(
+                                                    div()
+                                                        .id("settings-autodetect-btn")
+                                                        .debug_selector(|| "settings-autodetect-btn".into())
+                                                        .h(px(30.))
+                                                        .px(px(10.))
+                                                        .rounded(theme.radius_md)
+                                                        .bg(theme.surface_secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.text_primary)
+                                                        .hover(|s| s.bg(theme.nav_selected))
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            let email = this.acct_email_input.read(cx).value().to_string();
+                                                            this.detecting_email = true;
+                                                            this.detect_status = Some("Detecting server settings via DNS…".into());
+                                                            cx.notify();
+                                                            let (tx, rx) = flume::bounded(1);
+                                                            let email_for_thread = email.clone();
+                                                            std::thread::spawn(move || {
+                                                                let rt = tokio::runtime::Builder::new_current_thread()
+                                                                    .enable_all()
+                                                                    .build();
+                                                                let res = match rt {
+                                                                    Ok(rt) => rt.block_on(crate::config::detect_email_provider(&email_for_thread)),
+                                                                    Err(e) => Err(format!("Runtime error: {e}")),
+                                                                };
+                                                                let _ = tx.send(res);
+                                                            });
+                                                            cx.spawn_in(window, async move |view, cx| {
+                                                                if let Ok(res) = rx.recv_async().await {
+                                                                    let _ = view.update_in(cx, |this, window, cx| {
+                                                                        this.detecting_email = false;
+                                                                        match res {
+                                                                            Ok(detected) => {
+                                                                                this.imap_host_input.update(cx, |s, cx| s.set_value(detected.imap_host.clone(), window, cx));
+                                                                                this.imap_port_input.update(cx, |s, cx| s.set_value(detected.imap_port.to_string(), window, cx));
+                                                                                this.smtp_host_input.update(cx, |s, cx| s.set_value(detected.smtp_host.clone(), window, cx));
+                                                                                this.smtp_port_input.update(cx, |s, cx| s.set_value(detected.smtp_port.to_string(), window, cx));
+                                                                                this.imap_encryption = detected.imap_encryption;
+                                                                                this.smtp_encryption = detected.smtp_encryption;
+                                                                                this.detect_status = Some(detected.note);
+                                                                                if detected.recommends_oauth == Some(OAuthProvider::Microsoft) {
+                                                                                    this.ms_email_hint_input.update(cx, |s, cx| s.set_value(email.trim().to_string(), window, cx));
+                                                                                    this.ms_form_open = true;
+                                                                                }
+                                                                            }
+                                                                            Err(err) => {
+                                                                                this.detect_status = Some(err);
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    });
+                                                                }
+                                                            })
+                                                            .detach();
+                                                        }))
+                                                        .child(if detecting_email { "Detecting…" } else { "Auto-detect" }),
+                                                ),
                                         )
+                                        .when_some(detect_status, |el, msg| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.info)
+                                                    .child(SharedString::from(msg)),
+                                            )
+                                        })
                                         .child(
                                             h_flex()
                                                 .gap(px(8.))
                                                 .child(field_box(Input::new(&self.imap_host_input).appearance(false).into_any_element()))
-                                                .child(div().w(px(80.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(theme.radius_md).bg(theme.background).border_1().border_color(theme.border).child(Input::new(&self.imap_port_input).appearance(false))),
+                                                .child(div().w(px(72.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(theme.radius_md).bg(theme.background).border_1().border_color(theme.border).child(Input::new(&self.imap_port_input).appearance(false)))
+                                                .child(
+                                                    div()
+                                                        .id("settings-imap-enc-btn")
+                                                        .h(px(30.))
+                                                        .px(px(10.))
+                                                        .rounded(theme.radius_md)
+                                                        .bg(theme.surface_secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.))
+                                                        .text_color(theme.text_primary)
+                                                        .hover(|s| s.bg(theme.nav_selected))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.imap_encryption = next_enc(&this.imap_encryption);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(enc_label(&imap_enc_cur)),
+                                                ),
                                         )
                                         .child(
                                             h_flex()
                                                 .gap(px(8.))
                                                 .child(field_box(Input::new(&self.smtp_host_input).appearance(false).into_any_element()))
-                                                .child(div().w(px(80.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(theme.radius_md).bg(theme.background).border_1().border_color(theme.border).child(Input::new(&self.smtp_port_input).appearance(false))),
+                                                .child(div().w(px(72.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(theme.radius_md).bg(theme.background).border_1().border_color(theme.border).child(Input::new(&self.smtp_port_input).appearance(false)))
+                                                .child(
+                                                    div()
+                                                        .id("settings-smtp-enc-btn")
+                                                        .h(px(30.))
+                                                        .px(px(10.))
+                                                        .rounded(theme.radius_md)
+                                                        .bg(theme.surface_secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.))
+                                                        .text_color(theme.text_primary)
+                                                        .hover(|s| s.bg(theme.nav_selected))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.smtp_encryption = next_enc(&this.smtp_encryption);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(enc_label(&smtp_enc_cur)),
+                                                ),
                                         )
-                                        .child(field_box(Input::new(&self.acct_password_input).appearance(false).into_any_element()))
+                                        .child(
+                                            h_flex()
+                                                .gap(px(8.))
+                                                .child(field_box(Input::new(&self.acct_login_input).appearance(false).into_any_element()))
+                                                .child(field_box(Input::new(&self.acct_password_input).appearance(false).into_any_element())),
+                                        )
                                         .child(
                                             h_flex()
                                                 .justify_end()
@@ -1509,14 +1821,27 @@ impl Render for SettingsView {
                                                         .on_click(move |_, _, cx| {
                                                             let name = n_in.read(cx).value().to_string();
                                                             let email = e_in.read(cx).value().to_string();
+                                                            let login = l_in.read(cx).value().to_string();
                                                             let imap_host = ih_in.read(cx).value().to_string();
                                                             let imap_port = ip_in.read(cx).value().trim().parse::<u16>().unwrap_or(993);
                                                             let smtp_host = sh_in.read(cx).value().to_string();
                                                             let smtp_port = sp_in.read(cx).value().trim().parse::<u16>().unwrap_or(587);
                                                             let password = pw_in.read(cx).value().to_string();
+                                                            let imap_enc = imap_enc_cur.clone();
+                                                            let smtp_enc = smtp_enc_cur.clone();
                                                             ws_save_acct.update(cx, |w, cx| {
-                                                                w.configure_imap_smtp_account(
-                                                                    name, email, imap_host, imap_port, smtp_host, smtp_port, password, cx,
+                                                                w.configure_imap_smtp_account_full(
+                                                                    name,
+                                                                    email,
+                                                                    login,
+                                                                    imap_host,
+                                                                    imap_port,
+                                                                    imap_enc,
+                                                                    smtp_host,
+                                                                    smtp_port,
+                                                                    smtp_enc,
+                                                                    password,
+                                                                    cx,
                                                                 );
                                                             });
                                                         })

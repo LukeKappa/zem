@@ -997,10 +997,11 @@ async fn try_refresh_tokens(
 
     let _ = event_tx.send(BackendEvent::Status("Refreshing OAuth token…".into()));
 
-    match crate::auth::oauth::refresh_access_token(
+    match crate::auth::oauth::refresh_access_token_with_tenant(
         &oauth_cfg.client_id,
         &oauth_cfg.client_secret,
         &oauth_cfg.provider,
+        oauth_cfg.tenant_id.as_deref(),
         refresh_token,
         existing_email,
     )
@@ -1046,8 +1047,10 @@ async fn attempt_reconnect(
     *imap_backend = None;
     *smtp_backend = None;
 
-    // Reload tokens — must use spawn_blocking for keyring/zbus unless already supplied.
-    let mut fresh_tokens = if explicit_tokens.is_some() {
+    // Reload OAuth tokens only when OAuth is configured — never hijack password-based IMAP/SMTP accounts.
+    let mut fresh_tokens = if !config.has_valid_oauth() {
+        None
+    } else if explicit_tokens.is_some() {
         explicit_tokens
     } else {
         let has_account = config.has_account();
@@ -2049,6 +2052,20 @@ pub fn resolve_special_folder(
 
     let candidates: &[&str] = match logical {
         "archive" => &["Archive", "[Gmail]/All Mail", "[Google Mail]/All Mail", "All Mail"],
+        "sent" => &[
+            "Sent",
+            "Sent Items",
+            "[Gmail]/Sent Mail",
+            "[Google Mail]/Sent Mail",
+            "Sent Messages",
+        ],
+        "spam" => &[
+            "Spam",
+            "Junk",
+            "Junk Email",
+            "[Gmail]/Spam",
+            "[Google Mail]/Spam",
+        ],
         "trash" => &[
             "Trash",
             "[Gmail]/Trash",

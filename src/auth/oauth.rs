@@ -1,16 +1,66 @@
 use std::time::Duration;
 
-use oauth2::basic::BasicClient;
+use base64::Engine;
+use oauth2::basic::{BasicErrorResponseType, BasicRevocationErrorResponse, BasicTokenIntrospectionResponse, BasicTokenType};
 use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge,
-    RedirectUrl, RefreshToken, Scope, TokenResponse, TokenUrl,
+    AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, ExtraTokenFields,
+    PkceCodeChallenge, RedirectUrl, RefreshToken, Scope, StandardErrorResponse,
+    StandardRevocableToken, StandardTokenResponse, TokenResponse, TokenUrl,
 };
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
 use super::provider::OAuthProvider;
 use super::token_store::Tokens;
+
+/// Extra fields returned by OIDC/OAuth token endpoints (such as Microsoft's `id_token`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct OAuthExtraFields {
+    #[serde(default)]
+    id_token: Option<String>,
+}
+
+impl ExtraTokenFields for OAuthExtraFields {}
+
+type OidcClient = oauth2::Client<
+    StandardErrorResponse<BasicErrorResponseType>,
+    StandardTokenResponse<OAuthExtraFields, BasicTokenType>,
+    BasicTokenIntrospectionResponse,
+    StandardRevocableToken,
+    BasicRevocationErrorResponse,
+    oauth2::EndpointSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointSet,
+>;
+
+fn build_oauth_client(
+    client_id: &str,
+    client_secret: &str,
+    provider: &OAuthProvider,
+    tenant_id: Option<&str>,
+    redirect_uri: Option<String>,
+) -> Result<OidcClient, String> {
+    let auth_url =
+        AuthUrl::new(provider.auth_url_for_tenant(tenant_id)).map_err(|e| e.to_string())?;
+    let token_url =
+        TokenUrl::new(provider.token_url_for_tenant(tenant_id)).map_err(|e| e.to_string())?;
+
+    let mut client = oauth2::Client::new(ClientId::new(client_id.to_string()))
+        .set_auth_uri(auth_url)
+        .set_token_uri(token_url);
+
+    if !client_secret.trim().is_empty() {
+        client = client.set_client_secret(ClientSecret::new(client_secret.trim().to_string()));
+    }
+    if let Some(uri) = redirect_uri {
+        client = client.set_redirect_uri(RedirectUrl::new(uri).map_err(|e| e.to_string())?);
+    }
+    Ok(client)
+}
 
 /// Build a reqwest client with redirects disabled per `oauth2` v5 security guidance.
 fn oauth_http_client() -> Result<reqwest::Client, String> {
@@ -33,23 +83,29 @@ pub async fn run_oauth_flow(
     client_secret: &str,
     provider: &OAuthProvider,
     custom_redirect_uri: Option<&str>,
+    tenant_id: Option<&str>,
+    login_hint: Option<&str>,
     status_tx: &flume::Sender<super::AuthEvent>,
 ) -> Result<Tokens, String> {
     let client_id = client_id.trim();
     let client_secret = client_secret.trim();
-    if client_id.is_empty()
-        || client_secret.is_empty()
-        || client_id.eq_ignore_ascii_case("YOUR_CLIENT_ID")
-        || client_secret.eq_ignore_ascii_case("YOUR_CLIENT_SECRET")
-    {
-        return Err(
-            "OAuth is not configured yet. Click \"Import Google OAuth JSON…\" in Settings first."
-                .into(),
-        );
+    let missing_secret = provider.requires_client_secret()
+        && (client_secret.is_empty() || client_secret.eq_ignore_ascii_case("YOUR_CLIENT_SECRET"));
+    if client_id.is_empty() || client_id.eq_ignore_ascii_case("YOUR_CLIENT_ID") || missing_secret {
+        return Err(match provider {
+            OAuthProvider::Gmail => {
+                "Google OAuth is not configured yet. Click \"Import Google OAuth JSON…\" in Settings first."
+                    .into()
+            }
+            OAuthProvider::Microsoft => {
+                "Microsoft OAuth requires an Application (Client) ID. Enter your Microsoft Client ID in Settings first."
+                    .into()
+            }
+        });
     }
 
     // Bind loopback listener: either an explicit loopback redirect_uri (for "web" clients)
-    // or an OS-assigned ephemeral port on 127.0.0.1 (standard for Google Desktop apps).
+    // or an OS-assigned ephemeral port on 127.0.0.1 (standard for Desktop public clients).
     let (listener, redirect_uri) = if let Some(uri) = custom_redirect_uri {
         let parsed = Url::parse(uri).map_err(|e| format!("Invalid redirect_uri `{uri}`: {e}"))?;
         let host = parsed.host_str().unwrap_or("127.0.0.1");
@@ -73,13 +129,13 @@ pub async fn run_oauth_flow(
         (listener, format!("http://127.0.0.1:{}", local_addr.port()))
     };
 
-    let client = BasicClient::new(ClientId::new(client_id.to_string()))
-        .set_client_secret(ClientSecret::new(client_secret.to_string()))
-        .set_auth_uri(AuthUrl::new(provider.auth_url().to_string()).map_err(|e| e.to_string())?)
-        .set_token_uri(
-            TokenUrl::new(provider.token_url().to_string()).map_err(|e| e.to_string())?,
-        )
-        .set_redirect_uri(RedirectUrl::new(redirect_uri).map_err(|e| e.to_string())?);
+    let client = build_oauth_client(
+        client_id,
+        client_secret,
+        provider,
+        tenant_id,
+        Some(redirect_uri),
+    )?;
 
     // Generate PKCE challenge
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
@@ -91,14 +147,29 @@ pub async fn run_oauth_flow(
         auth_request = auth_request.add_scope(Scope::new(scope.to_string()));
     }
 
-    // Request offline access for refresh token and always show account picker when switching
-    auth_request = auth_request.add_extra_param("access_type", "offline");
-    auth_request = auth_request.add_extra_param("prompt", "select_account consent");
+    match provider {
+        OAuthProvider::Gmail => {
+            // Request offline access for refresh token and always show account picker when switching
+            auth_request = auth_request.add_extra_param("access_type", "offline");
+            auth_request = auth_request.add_extra_param("prompt", "select_account consent");
+        }
+        OAuthProvider::Microsoft => {
+            // Microsoft v2.0 uses `offline_access` scope for refresh tokens.
+            auth_request = auth_request.add_extra_param("prompt", "select_account");
+        }
+    }
+
+    if let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty() && s.contains('@') && !s.eq_ignore_ascii_case("you@example.com")) {
+        auth_request = auth_request.add_extra_param("login_hint", hint);
+    }
 
     let (auth_url, csrf_token) = auth_request.set_pkce_challenge(pkce_challenge).url();
 
     // Open browser
-    let _ = status_tx.send(super::AuthEvent::Status("Opening browser for Google sign-in…".into()));
+    let provider_name = provider.display_name();
+    let _ = status_tx.send(super::AuthEvent::Status(format!(
+        "Opening browser for {provider_name} sign-in…"
+    )));
 
     if let Err(e) = crate::open_external(auth_url.as_str()) {
         return Err(format!("Failed to open browser automatically: {e}"));
@@ -113,7 +184,7 @@ pub async fn run_oauth_flow(
         accept_callback(&listener, csrf_token.secret()),
     )
     .await
-    .map_err(|_| "Timed out waiting for Google sign-in (5 minutes)".to_string())??;
+    .map_err(|_| format!("Timed out waiting for {provider_name} sign-in (5 minutes)"))??;
 
     // Exchange code for tokens
     let _ = status_tx.send(super::AuthEvent::Status("Exchanging authorization code…".into()));
@@ -129,10 +200,13 @@ pub async fn run_oauth_flow(
 
     let access_token = token_result.access_token().secret().clone();
     let refresh_token = token_result.refresh_token().map(|t| t.secret().clone());
+    let id_token = token_result.extra_fields().id_token.as_deref();
 
-    // Fetch the user's email from Google's userinfo endpoint
+    // Determine the authenticated user's email
     let _ = status_tx.send(super::AuthEvent::Status("Fetching account info…".into()));
-    let email = fetch_user_email(&http_client, &access_token).await.ok();
+    let email = id_token
+        .and_then(extract_email_from_jwt)
+        .or(fetch_user_email(&http_client, provider, &access_token).await.ok());
 
     Ok(Tokens {
         access_token,
@@ -149,16 +223,37 @@ pub async fn refresh_access_token(
     refresh_token: &str,
     existing_email: Option<String>,
 ) -> Result<Tokens, String> {
-    let client = BasicClient::new(ClientId::new(client_id.trim().to_string()))
-        .set_client_secret(ClientSecret::new(client_secret.trim().to_string()))
-        .set_auth_uri(AuthUrl::new(provider.auth_url().to_string()).map_err(|e| e.to_string())?)
-        .set_token_uri(
-            TokenUrl::new(provider.token_url().to_string()).map_err(|e| e.to_string())?,
-        );
+    refresh_access_token_with_tenant(
+        client_id,
+        client_secret,
+        provider,
+        None,
+        refresh_token,
+        existing_email,
+    )
+    .await
+}
+
+/// Refresh an expired OAuth 2.0 access token with an optional tenant override (for Microsoft 365).
+pub async fn refresh_access_token_with_tenant(
+    client_id: &str,
+    client_secret: &str,
+    provider: &OAuthProvider,
+    tenant_id: Option<&str>,
+    refresh_token: &str,
+    existing_email: Option<String>,
+) -> Result<Tokens, String> {
+    let client = build_oauth_client(client_id.trim(), client_secret.trim(), provider, tenant_id, None)?;
 
     let http_client = oauth_http_client()?;
-    let token_result = client
-        .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
+    let refresh_tok = RefreshToken::new(refresh_token.to_string());
+    let mut refresh_req = client.exchange_refresh_token(&refresh_tok);
+    if matches!(provider, OAuthProvider::Microsoft) {
+        for scope in provider.scopes() {
+            refresh_req = refresh_req.add_scope(Scope::new(scope.to_string()));
+        }
+    }
+    let token_result = refresh_req
         .request_async(&http_client)
         .await
         .map_err(|e| format!("Token refresh failed: {e}"))?;
@@ -168,10 +263,13 @@ pub async fn refresh_access_token(
         .refresh_token()
         .map(|t| t.secret().clone())
         .or_else(|| Some(refresh_token.to_string()));
+    let id_token = token_result.extra_fields().id_token.as_deref();
 
     let email = match existing_email {
         Some(e) if !e.trim().is_empty() && e != "you@example.com" => Some(e),
-        _ => fetch_user_email(&http_client, &access_token).await.ok(),
+        _ => id_token
+            .and_then(extract_email_from_jwt)
+            .or(fetch_user_email(&http_client, provider, &access_token).await.ok()),
     };
 
     Ok(Tokens {
@@ -181,10 +279,38 @@ pub async fn refresh_access_token(
     })
 }
 
-/// Fetch the authenticated user's email from Google's userinfo endpoint.
-async fn fetch_user_email(client: &reqwest::Client, access_token: &str) -> Result<String, String> {
+/// Extract an email address from an OIDC `id_token` JWT payload (`preferred_username`, `email`, or `upn`).
+pub fn extract_email_from_jwt(jwt: &str) -> Option<String> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    for key in ["preferred_username", "email", "upn"] {
+        if let Some(val) = json.get(key).and_then(|v| v.as_str()) {
+            let trimmed = val.trim();
+            if trimmed.contains('@') {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Fetch the authenticated user's email from the provider's userinfo endpoint.
+async fn fetch_user_email(
+    client: &reqwest::Client,
+    provider: &OAuthProvider,
+    access_token: &str,
+) -> Result<String, String> {
+    let url = match provider {
+        OAuthProvider::Gmail => "https://www.googleapis.com/oauth2/v2/userinfo",
+        OAuthProvider::Microsoft => "https://graph.microsoft.com/oidc/userinfo",
+    };
+
     let resp = client
-        .get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .get(url)
         .bearer_auth(access_token)
         .send()
         .await
@@ -199,10 +325,14 @@ async fn fetch_user_email(client: &reqwest::Client, access_token: &str) -> Resul
         .await
         .map_err(|e| format!("userinfo parse failed: {e}"))?;
 
-    json.get("email")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| "no email in userinfo response".into())
+    for key in ["email", "preferred_username", "upn"] {
+        if let Some(val) = json.get(key).and_then(|v| v.as_str()) {
+            if val.contains('@') {
+                return Ok(val.to_string());
+            }
+        }
+    }
+    Err("no email in userinfo response".into())
 }
 
 /// Loop accepting HTTP connections on the loopback listener until the real OAuth redirect

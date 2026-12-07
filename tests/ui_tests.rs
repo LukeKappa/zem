@@ -106,6 +106,7 @@ fn google_oauth_json_parsing_installed_and_web() {
         provider: OAuthProvider::Gmail,
         credentials_file: None,
         redirect_uri: None,
+        tenant_id: None,
     };
     assert!(!placeholder.is_configured());
 
@@ -115,6 +116,7 @@ fn google_oauth_json_parsing_installed_and_web() {
         provider: OAuthProvider::Gmail,
         credentials_file: None,
         redirect_uri: None,
+        tenant_id: None,
     };
     assert!(valid.is_configured());
 }
