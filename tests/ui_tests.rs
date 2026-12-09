@@ -1226,5 +1226,52 @@ fn dark_mode_inverts_light_email_cards_and_dark_text_while_preserving_brand_acce
     assert!(light_lum > 0.95);
 }
 
+#[test]
+fn selectable_text_word_and_drag_selection() {
+    use gpui::{point, px};
+    use zem::ui::selectable_text::{TextSelectionState, char_in_drag_selection, word_range_at};
+
+    // Double-click word selection picks up login codes and emails cleanly
+    let s = "708153 is your login code";
+    let r = word_range_at(s, 2);
+    assert_eq!(&s[r], "708153");
+
+    let email_line = "Contact hello@taketaketake.com for help";
+    let r2 = word_range_at(email_line, 12);
+    assert_eq!(&email_line[r2], "hello@taketaketake.com");
+
+    // Same-line drag selection (left-to-right and right-to-left)
+    let lh = px(20.);
+    let cw = px(8.);
+    assert!(char_in_drag_selection(
+        point(px(100.), px(50.)),
+        cw,
+        lh,
+        point(px(90.), px(58.)),
+        point(px(140.), px(60.)),
+    ));
+    assert!(char_in_drag_selection(
+        point(px(100.), px(50.)),
+        cw,
+        lh,
+        point(px(140.), px(60.)),
+        point(px(90.), px(58.)),
+    ));
+    assert!(!char_in_drag_selection(
+        point(px(60.), px(50.)),
+        cw,
+        lh,
+        point(px(90.), px(58.)),
+        point(px(140.), px(60.)),
+    ));
+
+    // Multi-line drag selection joins fragments in reading order
+    let mut st = TextSelectionState::new();
+    st.record_fragment(120.0, 20.0, "Enter this code".into());
+    st.record_fragment(90.0, 20.0, "708153".into());
+    assert_eq!(st.selected_text().as_deref(), Some("708153\nEnter this code"));
+}
+
+
 
 

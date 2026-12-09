@@ -6,6 +6,7 @@ pub mod email_viewer;
 pub mod icons;
 pub mod keybinds;
 pub mod rich_body;
+pub mod selectable_text;
 pub mod settings;
 pub mod sidebar;
 pub mod status_bar;
@@ -202,41 +203,76 @@ impl ZemApp {
             return;
         }
 
-        // Escape closes overlays, in-email find, blurs search, or clears active search
+        // Escape closes overlays, in-email find, blurs search, clears selection, or clears active search
         if key == "escape" {
             let mut should_refocus_workspace = false;
+            let mut handled_overlay = false;
             self.workspace.update(cx, |ws, cx| {
                 ws.input_selected_all = false;
                 if ws.shortcuts_modal_open {
                     ws.shortcuts_modal_open = false;
                     should_refocus_workspace = true;
+                    handled_overlay = true;
                     cx.notify();
                 } else if ws.show_original_open {
                     ws.show_original_open = false;
                     should_refocus_workspace = true;
+                    handled_overlay = true;
                     cx.notify();
                 } else if ws.command_palette_open {
                     ws.toggle_command_palette(cx);
                     should_refocus_workspace = true;
+                    handled_overlay = true;
                 } else if ws.compose.open {
                     ws.close_compose(cx);
                     should_refocus_workspace = true;
+                    handled_overlay = true;
                 } else if ws.email_find_open {
                     ws.close_email_find(cx);
                     should_refocus_workspace = true;
+                    handled_overlay = true;
                 } else if ws.active_input != ActiveInput::None {
                     ws.active_input = ActiveInput::None;
                     should_refocus_workspace = true;
+                    handled_overlay = true;
                     cx.notify();
-                } else if !ws.search_query.is_empty() {
-                    ws.clear_search(cx);
                 }
             });
+            if !handled_overlay {
+                if self.email_viewer.read(cx).has_selection() {
+                    self.email_viewer.update(cx, |v, cx| v.clear_selection(cx));
+                    window.refresh();
+                } else {
+                    self.workspace.update(cx, |ws, cx| {
+                        if !ws.search_query.is_empty() {
+                            ws.clear_search(cx);
+                        }
+                    });
+                }
+            }
             if should_refocus_workspace {
                 window.focus(&self.focus_handle);
             }
             cx.stop_propagation();
             return;
+        }
+
+        // Ctrl+C / Cmd+C copies selected text from the email viewer when not composing or editing an input
+        if key == "c"
+            && (ks.modifiers.control || ks.modifiers.platform)
+            && !ks.modifiers.alt
+            && !compose_open
+            && (active_input == ActiveInput::None || self.email_viewer.read(cx).has_selection())
+        {
+            if let Some(selected) = self.email_viewer.read(cx).selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                self.workspace.update(cx, |ws, cx| {
+                    ws.status_message = "Copied to clipboard".into();
+                    cx.notify();
+                });
+                cx.stop_propagation();
+                return;
+            }
         }
 
         // Command palette list navigation

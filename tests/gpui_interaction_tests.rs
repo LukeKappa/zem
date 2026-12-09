@@ -785,3 +785,314 @@ fn test_gmail_parity_chords_shortcuts_category_tabs_bulk_select_and_compose_guar
         assert_eq!(w.config.smtp.as_ref().unwrap().host, "smtp.fastmail.com");
     });
 }
+
+#[gpui::test]
+fn test_email_viewer_drag_select_and_copy(cx: &mut TestAppContext) {
+    let (_ws, _cmd_rx, vcx, win) = setup_real_mailbox_window(cx);
+    vcx.run_until_parked();
+    let bounds = vcx
+        .debug_bounds("viewer-subject-wrap")
+        .expect("viewer-subject-wrap bounds");
+    let start = point(bounds.left() + px(2.), bounds.center().y);
+    let end = point(bounds.right() - px(2.), bounds.center().y);
+
+    vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    vcx.dispatch_keystroke(
+        win,
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            key: "c".into(),
+            key_char: None,
+        },
+    );
+    vcx.run_until_parked();
+
+    let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert!(
+        copied.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        "Expected Ctrl+C after dragging across subject to copy text, got: {copied:?}"
+    );
+
+    // Also test dragging across the email body ("Use this Spotify login code: 559588")
+    let body_bounds = vcx
+        .debug_bounds("viewer-body-wrap")
+        .expect("viewer-body-wrap bounds");
+    let b_start = point(body_bounds.left() + px(2.), body_bounds.top() + px(10.));
+    let b_end = point(body_bounds.right() - px(2.), body_bounds.top() + px(10.));
+    vcx.simulate_mouse_down(b_start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(b_end, Some(MouseButton::Left), Modifiers::none());
+    vcx.simulate_mouse_up(b_end, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    vcx.dispatch_keystroke(
+        win,
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            key: "c".into(),
+            key_char: None,
+        },
+    );
+    vcx.run_until_parked();
+
+    let copied_body = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert!(
+        copied_body
+            .as_deref()
+            .map(|s| s.contains("559588"))
+            .unwrap_or(false),
+        "Expected Ctrl+C after dragging across body to contain 559588, got: {copied_body:?}"
+    );
+
+    // Load a multi-paragraph HTML card email (like a login code email) and test drag + double-click
+    _ws.update(vcx, |w, cx| {
+        w.apply_backend_event(
+            BackendEvent::MessageLoaded {
+                folder: "INBOX".into(),
+                uid: "10".into(),
+                body: concat!(
+                    "<html><body><div style=\"border:1px solid #333;padding:16px;\">",
+                    "<p>708153</p>",
+                    "<p>Enter this code in the app to sign in. It expires in 5 minutes.</p>",
+                    "</div></body></html>"
+                )
+                .into(),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+
+    let card_body = vcx
+        .debug_bounds("viewer-body-wrap")
+        .expect("viewer-body-wrap bounds for html card");
+    // Multi-paragraph drag across the card
+    let c_start = point(card_body.left() + px(4.), card_body.top() + px(18.));
+    let c_end = point(card_body.right() - px(4.), card_body.bottom() - px(12.));
+    vcx.simulate_mouse_down(c_start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(c_end, Some(MouseButton::Left), Modifiers::none());
+    vcx.simulate_mouse_up(c_end, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    vcx.dispatch_keystroke(
+        win,
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            key: "c".into(),
+            key_char: None,
+        },
+    );
+    vcx.run_until_parked();
+
+    let copied_card = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert!(
+        copied_card
+            .as_deref()
+            .map(|s| s.contains("708153") && s.contains("Enter this code"))
+            .unwrap_or(false),
+        "Expected multi-paragraph card selection to contain 708153 and body text, got: {copied_card:?}"
+    );
+
+    // 4. Right-to-left drag across subject + toolbar Copy button
+    let subj_bounds = vcx
+        .debug_bounds("viewer-subject-wrap")
+        .expect("viewer-subject-wrap bounds");
+    let rtl_start = point(subj_bounds.right() - px(2.), subj_bounds.center().y);
+    let rtl_end = point(subj_bounds.left() + px(2.), subj_bounds.center().y);
+    vcx.simulate_mouse_down(rtl_start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(rtl_end, Some(MouseButton::Left), Modifiers::none());
+    vcx.simulate_mouse_up(rtl_end, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    let copy_btn = vcx
+        .debug_bounds("btn-copy-selection")
+        .expect("Copy toolbar button should appear when text is selected");
+    vcx.write_to_clipboard(ClipboardItem::new_string("__CLEARED__".into()));
+    vcx.simulate_mouse_down(copy_btn.center(), MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(copy_btn.center(), MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    let copied_via_btn = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert!(
+        copied_via_btn
+            .as_deref()
+            .map(|s| s.contains("Spotify"))
+            .unwrap_or(false),
+        "Expected toolbar Copy button to copy RTL-selected subject, got: {copied_via_btn:?}"
+    );
+    _ws.read_with(vcx, |w, _| {
+        assert_eq!(w.status_message, "Copied to clipboard");
+    });
+
+    // 5. Escape clears selection and hides toolbar Copy button
+    vcx.simulate_mouse_down(rtl_start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(rtl_end, Some(MouseButton::Left), Modifiers::none());
+    vcx.simulate_mouse_up(rtl_end, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("btn-copy-selection").is_some());
+
+    vcx.simulate_keystrokes("escape");
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+    vcx.write_to_clipboard(ClipboardItem::new_string("__CLEARED__".into()));
+    vcx.dispatch_keystroke(
+        win,
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            key: "c".into(),
+            key_char: None,
+        },
+    );
+    vcx.run_until_parked();
+    let after_esc_clip = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(
+        after_esc_clip.as_deref(),
+        Some("__CLEARED__"),
+        "Escape should clear text selection so Ctrl+C does not copy"
+    );
+
+    // 6. Double-click (click_count = 2) selects a single word ("Spotify") and Ctrl+C copies it
+    let word_pt = point(subj_bounds.left() + px(72.), subj_bounds.center().y);
+    vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: word_pt,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    vcx.simulate_mouse_up(word_pt, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.write_to_clipboard(ClipboardItem::new_string("__CLEARED__".into()));
+    vcx.dispatch_keystroke(
+        win,
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            key: "c".into(),
+            key_char: None,
+        },
+    );
+    vcx.run_until_parked();
+    let dbl_copied = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert!(
+        dbl_copied
+            .as_deref()
+            .map(|s| !s.is_empty() && !s.contains(' ') && s != "__CLEARED__")
+            .unwrap_or(false),
+        "Expected double-click to select a single word, got: {dbl_copied:?}"
+    );
+
+    // 6b. Triple-click (click_count = 3) selects the entire subject line
+    vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: word_pt,
+        modifiers: Modifiers::none(),
+        click_count: 3,
+        first_mouse: false,
+    });
+    vcx.simulate_mouse_up(word_pt, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.write_to_clipboard(ClipboardItem::new_string("__CLEARED__".into()));
+    vcx.dispatch_keystroke(
+        win,
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            key: "c".into(),
+            key_char: None,
+        },
+    );
+    vcx.run_until_parked();
+    let triple_copied = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(
+        triple_copied.as_deref(),
+        Some("Your Spotify login code"),
+        "Expected triple-click to select the full subject block"
+    );
+
+    // 7. Standalone RichBlock::Link is selectable on drag
+    _ws.update(vcx, |w, cx| {
+        w.apply_backend_event(
+            BackendEvent::MessageLoaded {
+                folder: "INBOX".into(),
+                uid: "10".into(),
+                body: "<html><body><a href=\"https://example.com/job\">Junior Software Engineer Johannesburg</a></body></html>".into(),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    let link_body = vcx
+        .debug_bounds("viewer-body-wrap")
+        .expect("viewer-body-wrap bounds for link");
+    let l_start = point(link_body.left() + px(2.), link_body.top() + px(10.));
+    let l_end = point(link_body.right() - px(2.), link_body.top() + px(10.));
+    vcx.simulate_mouse_down(l_start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(l_end, Some(MouseButton::Left), Modifiers::none());
+    vcx.simulate_mouse_up(l_end, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.write_to_clipboard(ClipboardItem::new_string("__CLEARED__".into()));
+    vcx.dispatch_keystroke(
+        win,
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            key: "c".into(),
+            key_char: None,
+        },
+    );
+    vcx.run_until_parked();
+    let copied_link = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert!(
+        copied_link
+            .as_deref()
+            .map(|s| s.contains("Junior Software Engineer"))
+            .unwrap_or(false),
+        "Expected standalone link text to be drag-selectable, got: {copied_link:?}"
+    );
+
+    // 8. Switching emails clears selection so Ctrl+C does not copy stale text
+    _ws.update(vcx, |w, cx| {
+        w.select_next_email(cx);
+    });
+    vcx.run_until_parked();
+    vcx.write_to_clipboard(ClipboardItem::new_string("__CLEARED__".into()));
+    vcx.dispatch_keystroke(
+        win,
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            key: "c".into(),
+            key_char: None,
+        },
+    );
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("__CLEARED__"),
+        "Switching emails should clear text selection"
+    );
+}

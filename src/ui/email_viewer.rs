@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -8,6 +11,7 @@ use super::rich_body::{
     AttachmentMeta, InlineSpan, RichBlock, RichDocument, RichImageSource, TextAlign,
     find_case_insensitive_ranges, format_file_size,
 };
+use super::selectable_text::{SelectableRegion, SelectableText, TextSelectionState};
 use super::theme::Theme;
 use super::tooltip::Tooltip;
 use super::workspace::{
@@ -30,9 +34,26 @@ pub struct EmailViewer {
     cached_uid: Option<String>,
     cached_body_hash: u64,
     cached_doc: Option<RichDocument>,
+    selection: Rc<RefCell<TextSelectionState>>,
+    focus_handle: FocusHandle,
 }
 
 impl EmailViewer {
+    pub fn selected_text(&self) -> Option<String> {
+        self.selection.borrow().selected_text()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.borrow().has_selection()
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selection.borrow().mode != super::selectable_text::SelectionMode::None {
+            self.selection.borrow_mut().clear();
+            cx.notify();
+        }
+    }
+
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in email…"));
@@ -81,6 +102,8 @@ impl EmailViewer {
             cached_uid: None,
             cached_body_hash: 0,
             cached_doc: None,
+            selection: Rc::new(RefCell::new(TextSelectionState::new())),
+            focus_handle: cx.focus_handle(),
         }
     }
 }
@@ -185,9 +208,17 @@ impl Render for EmailViewer {
                 self.scroll_handle.set_offset(point(px(0.), px(0.)));
                 self.show_remote_images = !ws.block_external_images;
                 self.move_menu_open = false;
+                if switched_msg {
+                    self.selection.borrow_mut().clear();
+                }
             }
             self.had_body = has_body_now;
         }
+        let selected_snapshot = self.selection.borrow().selected_text();
+        let has_active_selection = selected_snapshot.is_some();
+        self.selection.borrow_mut().begin_frame();
+        let selection_state = self.selection.clone();
+        let selection_color = theme.info.opacity(0.35);
         if block_pref_changed {
             self.last_block_external_images = ws.block_external_images;
             self.show_remote_images = !ws.block_external_images;
@@ -319,18 +350,25 @@ impl Render for EmailViewer {
             );
         } else if let Some(doc) = self.cached_doc.as_ref() {
             if self.show_raw_text {
-                body_view = body_view.child(
-                    div()
-                        .p(px(12.))
-                        .rounded(theme.radius_md)
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(theme.hairline)
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
-                        .text_color(theme.text_secondary)
-                        .child(SharedString::from(doc.raw_text.clone())),
-                );
+                    body_view = body_view.child(
+                        div()
+                            .p(px(12.))
+                            .rounded(theme.radius_md)
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.hairline)
+                            .text_size(px(12.5))
+                            .line_height(px(19.))
+                            .text_color(theme.text_secondary)
+                            .child(SelectableText::new(
+                                "viewer-raw-text",
+                                SharedString::from(doc.raw_text.clone()),
+                                Vec::new(),
+                                Vec::new(),
+                                selection_state.clone(),
+                                selection_color,
+                            )),
+                    );
             } else if doc.blocks.is_empty() {
                 body_view = body_view.child(
                     div()
@@ -362,6 +400,8 @@ impl Render for EmailViewer {
                         self.show_remote_images,
                         effective_lum,
                         if find_open { &find_query } else { "" },
+                        &selection_state,
+                        selection_color,
                     ));
                 }
 
@@ -433,7 +473,48 @@ impl Render for EmailViewer {
                                     .on_click(move |_, _, cx| {
                                         ws_forward.update(cx, |w, cx| w.open_forward(cx));
                                     }),
-                            ),
+                            )
+                            .when(has_active_selection, |this| {
+                                let snapshot = selected_snapshot.clone();
+                                this.child(
+                                    div()
+                                        .id("btn-copy-selection")
+                                        .debug_selector(|| "btn-copy-selection".into())
+                                        .h(px(26.))
+                                        .px(px(9.))
+                                        .rounded(theme.radius_md)
+                                        .bg(theme.info.opacity(0.18))
+                                        .border_1()
+                                        .border_color(theme.info.opacity(0.45))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .hover(|s| s.bg(theme.info.opacity(0.28)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let text = this
+                                                    .selected_text()
+                                                    .or_else(|| snapshot.clone());
+                                                if let Some(selected) = text {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        selected,
+                                                    ));
+                                                    this.workspace.update(cx, |w, cx| {
+                                                        w.status_message =
+                                                            "Copied to clipboard".into();
+                                                        cx.notify();
+                                                    });
+                                                }
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Copy"),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -918,16 +999,44 @@ impl Render for EmailViewer {
                         ),
                 )
             })
-            // Scrollable message content with fast fade/slide transition
+            // Scrollable message content wrapped in SelectableRegion for window-level drag selection
             .child(
-                v_flex()
-                    .id("email-viewer-scroll")
-                    .track_scroll(&self.scroll_handle)
+                div()
                     .flex_1()
-                    .overflow_y_scroll()
-                    .px(px(28.))
-                    .py(px(22.))
-                    .gap(px(18.))
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(SelectableRegion::new(
+                        v_flex()
+                            .id("email-viewer-scroll")
+                            .track_focus(&self.focus_handle)
+                            .track_scroll(&self.scroll_handle)
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .cursor_text()
+                            .px(px(28.))
+                            .py(px(22.))
+                            .gap(px(18.))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                let ks = &event.keystroke;
+                                if ks.key.as_str() == "c"
+                                    && (ks.modifiers.control || ks.modifiers.platform)
+                                    && !ks.modifiers.alt
+                                {
+                                    if let Some(selected) = this.selected_text() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                                        this.workspace.update(cx, |ws, cx| {
+                                            ws.status_message = "Copied to clipboard".into();
+                                            cx.notify();
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                } else if ks.key.as_str() == "escape" && this.has_selection() {
+                                    this.clear_selection(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
                     // Subject + sender metadata header
                     .child(
                         v_flex()
@@ -937,10 +1046,18 @@ impl Render for EmailViewer {
                             .border_color(theme.hairline)
                             .child(
                                 div()
+                                    .debug_selector(|| "viewer-subject-wrap".into())
                                     .text_size(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
-                                    .child(subject),
+                                    .child(SelectableText::new(
+                                        "viewer-subject",
+                                        subject,
+                                        Vec::new(),
+                                        Vec::new(),
+                                        selection_state.clone(),
+                                        selection_color,
+                                    )),
                             )
                             .child(
                                 h_flex()
@@ -977,15 +1094,29 @@ impl Render for EmailViewer {
                                                                     .text_size(px(13.))
                                                                     .font_weight(FontWeight::SEMIBOLD)
                                                                     .text_color(theme.text_primary)
-                                                                    .child(sender_name),
+                                                                    .child(SelectableText::new(
+                                                                        "viewer-sender-name",
+                                                                        sender_name,
+                                                                        Vec::new(),
+                                                                        Vec::new(),
+                                                                        selection_state.clone(),
+                                                                        selection_color,
+                                                                    )),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .text_size(px(12.))
                                                                     .text_color(theme.text_tertiary)
-                                                                    .child(SharedString::from(format!(
-                                                                        "<{sender_addr}>"
-                                                                    ))),
+                                                                    .child(SelectableText::new(
+                                                                        "viewer-sender-addr",
+                                                                        SharedString::from(format!(
+                                                                            "<{sender_addr}>"
+                                                                        )),
+                                                                        Vec::new(),
+                                                                        Vec::new(),
+                                                                        selection_state.clone(),
+                                                                        selection_color,
+                                                                    )),
                                                             ),
                                                     )
                                                     .child(
@@ -995,17 +1126,31 @@ impl Render for EmailViewer {
                                                                 div()
                                                                     .text_size(px(11.5))
                                                                     .text_color(theme.text_tertiary)
-                                                                    .child(SharedString::from(format!(
-                                                                        "To: {to_text}"
-                                                                    ))),
+                                                                    .child(SelectableText::new(
+                                                                        "viewer-to",
+                                                                        SharedString::from(format!(
+                                                                            "To: {to_text}"
+                                                                        )),
+                                                                        Vec::new(),
+                                                                        Vec::new(),
+                                                                        selection_state.clone(),
+                                                                        selection_color,
+                                                                    )),
                                                             )
                                                             .when(!cc_text.is_empty(), |this| {
                                                                 this.child(
                                                                     div()
                                                                         .text_size(px(11.5))
                                                                         .text_color(theme.text_tertiary)
-                                                                        .child(SharedString::from(
-                                                                            format!("Cc: {cc_text}"),
+                                                                        .child(SelectableText::new(
+                                                                            "viewer-cc",
+                                                                            SharedString::from(
+                                                                                format!("Cc: {cc_text}"),
+                                                                            ),
+                                                                            Vec::new(),
+                                                                            Vec::new(),
+                                                                            selection_state.clone(),
+                                                                            selection_color,
                                                                         )),
                                                                 )
                                                             }),
@@ -1017,7 +1162,14 @@ impl Render for EmailViewer {
                                             .flex_shrink_0()
                                             .text_size(px(11.5))
                                             .text_color(theme.text_tertiary)
-                                            .child(date_text),
+                                            .child(SelectableText::new(
+                                                "viewer-date",
+                                                date_text,
+                                                Vec::new(),
+                                                Vec::new(),
+                                                selection_state.clone(),
+                                                selection_color,
+                                            )),
                                     ),
                             ),
                     )
@@ -1399,6 +1551,7 @@ impl Render for EmailViewer {
                     // Message body (constrained to a comfortable reading column)
                     .child(
                         v_flex()
+                            .debug_selector(|| "viewer-body-wrap".into())
                             .w_full()
                             .max_w(px(680.))
                             .child(body_view),
@@ -1418,7 +1571,14 @@ impl Render for EmailViewer {
                                             .border_color(theme.border)
                                             .text_size(px(12.))
                                             .text_color(theme.text_tertiary)
-                                            .child(SharedString::from(text.clone())),
+                                            .child(SelectableText::new(
+                                                SharedString::from(format!("quoted-text-{qi}")),
+                                                SharedString::from(text.clone()),
+                                                Vec::new(),
+                                                Vec::new(),
+                                                selection_state.clone(),
+                                                selection_color,
+                                            )),
                                     );
                                 }
                             }
@@ -1461,12 +1621,16 @@ impl Render for EmailViewer {
                                 .when(show_quoted, |s| s.child(qbox)),
                         )
                     })
-                    .with_animation(
-                        viewer_anim_id,
-                        Animation::new(std::time::Duration::from_millis(110))
-                            .with_easing(ease_in_out),
-                        |el, delta| el.opacity(delta).mt(px(6.0 * (1.0 - delta))),
-                    ),
+                            .with_animation(
+                                viewer_anim_id,
+                                Animation::new(std::time::Duration::from_millis(110))
+                                    .with_easing(ease_in_out),
+                                |el, delta| el.opacity(delta).mt(px(6.0 * (1.0 - delta))),
+                            ),
+                        selection_state.clone(),
+                        self.focus_handle.clone(),
+                        cx.entity_id(),
+                    )),
             )
             .into_any_element()
     }
@@ -1566,6 +1730,8 @@ fn render_rich_block(
     show_remote_images: bool,
     bg_lum: f32,
     find_query: &str,
+    selection_state: &Rc<RefCell<TextSelectionState>>,
+    selection_color: Hsla,
 ) -> AnyElement {
     match block {
         RichBlock::Heading {
@@ -1588,7 +1754,14 @@ fn render_rich_block(
                 .text_size(size)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
-                .child(render_plain_with_find(text, theme, find_query));
+                .child(render_plain_with_find(
+                    text,
+                    &format!("h-{id_prefix}"),
+                    theme,
+                    find_query,
+                    selection_state,
+                    selection_color,
+                ));
             if *align == TextAlign::Center {
                 el = el.text_center();
             } else if *align == TextAlign::Right {
@@ -1617,6 +1790,8 @@ fn render_rich_block(
                     theme,
                     bg_lum,
                     find_query,
+                    selection_state,
+                    selection_color,
                 ));
             if *bold {
                 el = el.font_weight(FontWeight::SEMIBOLD);
@@ -1636,7 +1811,14 @@ fn render_rich_block(
             .text_size(px(12.5))
             .line_height(px(19.))
             .text_color(pick_legible_text_color(None, bg_lum, theme.text_tertiary))
-            .child(render_plain_with_find(text, theme, find_query))
+            .child(render_plain_with_find(
+                text,
+                &format!("q-{id_prefix}"),
+                theme,
+                find_query,
+                selection_state,
+                selection_color,
+            ))
             .into_any_element(),
         RichBlock::ListItem {
             text,
@@ -1674,6 +1856,8 @@ fn render_rich_block(
                             theme,
                             bg_lum,
                             find_query,
+                            selection_state,
+                            selection_color,
                         )),
                 )
                 .into_any_element()
@@ -1687,7 +1871,14 @@ fn render_rich_block(
             .text_size(px(12.))
             .line_height(px(18.))
             .text_color(theme.text_secondary)
-            .child(render_plain_with_find(text, theme, find_query))
+            .child(render_plain_with_find(
+                text,
+                &format!("code-{id_prefix}"),
+                theme,
+                find_query,
+                selection_state,
+                selection_color,
+            ))
             .into_any_element(),
         RichBlock::Link {
             label,
@@ -1758,7 +1949,7 @@ fn render_rich_block(
             } else {
                 let link_fg = pick_legible_text_color(*text_color, bg_lum, theme.accent);
                 let hover_bg = theme.nav_hover;
-                let styled = StyledText::new(SharedString::from(label.clone())).with_highlights(vec![(
+                let base_highlights = vec![(
                     0..label.len(),
                     HighlightStyle {
                         color: Some(link_fg),
@@ -1769,22 +1960,37 @@ fn render_rich_block(
                         }),
                         ..Default::default()
                     },
-                )]);
+                )];
+                let merged = merge_search_highlights(
+                    label,
+                    &base_highlights,
+                    find_query,
+                    theme.warning,
+                    rgb(0x111111).into(),
+                );
+                let links = if label.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(0..label.len(), target_url)]
+                };
                 let mut el = div()
                     .id(SharedString::from(format!("rich-link-{id_prefix}")))
                     .w_full()
                     .min_w_0()
                     .py(px(2.))
                     .rounded(theme.radius_sm)
-                    .cursor_pointer()
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(link_fg)
                     .hover(move |s| s.bg(hover_bg))
-                    .on_click(move |_, _, _| {
-                        let _ = crate::open_external(&target_url);
-                    })
-                    .child(styled);
+                    .child(SelectableText::new(
+                        SharedString::from(format!("rich-link-text-{id_prefix}")),
+                        SharedString::from(label.clone()),
+                        merged,
+                        links,
+                        selection_state.clone(),
+                        selection_color,
+                    ));
                 if *align == TextAlign::Center {
                     el = el.text_center();
                 } else if *align == TextAlign::Right {
@@ -1975,6 +2181,8 @@ fn render_rich_block(
                                         theme,
                                         bg_lum,
                                         find_query,
+                                        selection_state,
+                                        selection_color,
                                     )),
                             );
                             continue;
@@ -1987,6 +2195,8 @@ fn render_rich_block(
                         show_remote_images,
                         bg_lum,
                         find_query,
+                        selection_state,
+                        selection_color,
                     ));
                 }
                 row = row.child(col);
@@ -2036,6 +2246,8 @@ fn render_rich_block(
                     show_remote_images,
                     inner_lum,
                     find_query,
+                    selection_state,
+                    selection_color,
                 ));
             }
             card.into_any_element()
@@ -2100,25 +2312,38 @@ pub fn merge_search_highlights(
     out
 }
 
-fn render_plain_with_find(text: &str, theme: &Theme, find_query: &str) -> AnyElement {
+fn render_plain_with_find(
+    text: &str,
+    id: &str,
+    theme: &Theme,
+    find_query: &str,
+    selection_state: &Rc<RefCell<TextSelectionState>>,
+    selection_color: Hsla,
+) -> AnyElement {
     let matches = find_case_insensitive_ranges(text, find_query);
-    if matches.is_empty() {
-        return SharedString::from(text.to_string()).into_any_element();
-    }
-    let hs = HighlightStyle {
-        background_color: Some(theme.warning),
-        color: Some(rgb(0x111111).into()),
-        ..Default::default()
+    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = if matches.is_empty() {
+        Vec::new()
+    } else {
+        let hs = HighlightStyle {
+            background_color: Some(theme.warning),
+            color: Some(rgb(0x111111).into()),
+            ..Default::default()
+        };
+        matches.into_iter().map(|r| (r, hs)).collect()
     };
-    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> =
-        matches.into_iter().map(|r| (r, hs)).collect();
-    StyledText::new(SharedString::from(text.to_string()))
-        .with_highlights(highlights)
-        .into_any_element()
+    SelectableText::new(
+        SharedString::from(id.to_string()),
+        SharedString::from(text.to_string()),
+        highlights,
+        Vec::new(),
+        selection_state.clone(),
+        selection_color,
+    )
+    .into_any_element()
 }
 
-/// Render a paragraph/list item with inline bold, italic, color, and clickable link spans
-/// using GPUI's native `StyledText` + `InteractiveText` so inline links flow seamlessly in-sentence.
+/// Render a paragraph/list item with inline bold, italic, color, clickable links, and mouse text selection.
+#[allow(clippy::too_many_arguments)]
 fn render_rich_text(
     text: &str,
     spans: &[InlineSpan],
@@ -2126,10 +2351,11 @@ fn render_rich_text(
     theme: &Theme,
     bg_lum: f32,
     find_query: &str,
+    selection_state: &Rc<RefCell<TextSelectionState>>,
+    selection_color: Hsla,
 ) -> AnyElement {
     let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-    let mut link_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut link_urls: Vec<String> = Vec::new();
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
 
     for span in spans {
         if span.start >= span.end
@@ -2156,8 +2382,7 @@ fn render_rich_text(
                     wavy: false,
                 });
             }
-            link_ranges.push(span.start..span.end);
-            link_urls.push(url.clone());
+            links.push((span.start..span.end, url.clone()));
         } else if let Some(c) = span.color {
             let fg = pick_legible_text_color(Some(c), bg_lum, theme.text_primary);
             hs.color = Some(fg);
@@ -2173,22 +2398,15 @@ fn render_rich_text(
         rgb(0x111111).into(),
     );
 
-    if merged.is_empty() {
-        return SharedString::from(text.to_string()).into_any_element();
-    }
-
-    let styled = StyledText::new(SharedString::from(text.to_string())).with_highlights(merged);
-    if link_ranges.is_empty() {
-        styled.into_any_element()
-    } else {
-        InteractiveText::new(SharedString::from(id.to_string()), styled)
-            .on_click(link_ranges, move |ix, _, _| {
-                if let Some(url) = link_urls.get(ix) {
-                    let _ = crate::open_external(url);
-                }
-            })
-            .into_any_element()
-    }
+    SelectableText::new(
+        SharedString::from(id.to_string()),
+        SharedString::from(text.to_string()),
+        merged,
+        links,
+        selection_state.clone(),
+        selection_color,
+    )
+    .into_any_element()
 }
 
 
