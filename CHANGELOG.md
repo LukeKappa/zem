@@ -2,6 +2,13 @@
 
 All notable changes to Zem are documented in this file.
 
+## [0.2.2] - 2026-12-09
+
+### Added
+- **Native Email Reader Text Selection**: Added [`SelectableText`](src/ui/selectable_text.rs) and `SelectableRegion` using GPUI's native DirectWrite `TextLayout::index_for_position` hit-testing for drag-selection (left-to-right, right-to-left, and multi-block), double-click word/code selection, and triple-click full-block selection across subjects, headers, plain-text bodies, rich HTML cards, standalone links, raw text, and quoted replies.
+- **Contextual `Copy` Toolbar Button & Shortcuts**: Added a `Copy` button in the email viewer toolbar when text is selected, alongside `Ctrl+C` / `Cmd+C` clipboard copy with `"Copied to clipboard"` status feedback and `Escape` / outside-click / email-switch selection clearing.
+- **Interaction Test Coverage**: Added end-to-end GPUI interaction tests in `tests/gpui_interaction_tests.rs` and unit tests in `tests/ui_tests.rs` covering drag selection, HTML cards, standalone links, double/triple-click, toolbar Copy, `Ctrl+C`, `Escape`, and email switching.
+
 ## [0.2.1] - 2026-12-07
 
 ### Added
