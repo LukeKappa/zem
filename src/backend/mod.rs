@@ -18,6 +18,13 @@ pub struct BackendService {
 }
 
 impl BackendService {
+    /// Inert backend channel for `--preview` / demo mode (no network or keyring access).
+    pub fn disconnected() -> Self {
+        let (cmd_tx, _cmd_rx) = flume::unbounded::<BackendCommand>();
+        let (_event_tx, event_rx) = flume::unbounded::<BackendEvent>();
+        Self { cmd_tx, event_rx }
+    }
+
     pub fn start(config: Config) -> Self {
         let (cmd_tx, cmd_rx) = flume::unbounded::<BackendCommand>();
         let (event_tx, event_rx) = flume::unbounded::<BackendEvent>();

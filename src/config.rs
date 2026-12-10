@@ -419,6 +419,33 @@ impl Config {
         Self::dir().join("config.toml")
     }
 
+    /// Clean in-memory preview configuration (no personal account or credentials).
+    pub fn preview_default() -> Self {
+        Self {
+            account: AccountSection {
+                name: "Alex Rivera".into(),
+                email: "alex@example.com".into(),
+                folder_aliases: Default::default(),
+            },
+            imap: ImapSection {
+                host: "imap.example.com".into(),
+                port: 993,
+                encryption: EncryptionMode::Tls,
+                login: "alex@example.com".into(),
+                password_command: None,
+            },
+            smtp: Some(SmtpSection {
+                host: "smtp.example.com".into(),
+                port: 587,
+                encryption: EncryptionMode::Starttls,
+                login: "alex@example.com".into(),
+                password_command: None,
+            }),
+            oauth: None,
+            preferences: PreferencesSection::default(),
+        }
+    }
+
     pub fn has_valid_oauth(&self) -> bool {
         self.oauth
             .as_ref()

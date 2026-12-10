@@ -4,16 +4,25 @@ use zem::backend::BackendService;
 use zem::config::Config;
 
 fn main() {
-    let config = match Config::load() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("\n{e}\n");
-            std::process::exit(1);
+    let preview = std::env::args().any(|arg| arg == "--preview");
+    let config = if preview {
+        Config::preview_default()
+    } else {
+        match Config::load() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("\n{e}\n");
+                std::process::exit(1);
+            }
         }
     };
 
     let headless = std::env::args().any(|arg| arg == "--headless");
-    let service = BackendService::start(config.clone());
+    let service = if preview {
+        BackendService::disconnected()
+    } else {
+        BackendService::start(config.clone())
+    };
 
     if headless {
         println!("Zem backend starting in headless mode…");
